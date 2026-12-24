@@ -1,0 +1,530 @@
+//! CLI entry point for `zmlip`:
+//!   zmlip eval  --input <file> --weights <orb.safetensors> [--charge Q] [--spin S] [--forces] [--cpu|--gpu] [--json]
+//!   zmlip relax --input <file> --out <file> --weights <orb.safetensors> [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--cpu|--gpu]
+//!   zmlip bind  --complex <file> --ligand-chain <chain|resname> --weights <orb.safetensors> [--pocket-radius 8.0] [--relax] [--charge-complex Q] [--charge-pocket Q] [--charge-ligand Q] [--spin-complex S] [--spin-pocket S] [--spin-ligand S] [--out-json result.json] [--cpu|--gpu]
+
+const std = @import("std");
+const build_options = @import("build_options");
+const zmlip = @import("zmlip");
+
+const ev_to_kcal = zmlip.orb.ev_to_kcal_mol;
+
+fn printUsage() void {
+    std.debug.print(
+        \\zmlip {s} - Pure-Zig orb-v3 (Orb-Mol) MLIP engine
+        \\
+        \\Usage:
+        \\  zmlip eval  --input <mol.xyz|mol.sdf|complex.cif|complex.pdb> --weights <orb.safetensors>
+        \\              [--charge Q] [--spin S] [--forces] [--confidence] [--cpu|--gpu] [--json]
+        \\  zmlip relax --input <in> --out <out.xyz|out.cif> --weights <orb.safetensors>
+        \\              [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--cpu|--gpu] [--verbose]
+        \\  zmlip bind  --complex <complex.cif|complex.pdb> --ligand-chain <chain|resname> --weights <orb.safetensors>
+        \\              [--pocket-radius 8.0] [--relax] [--fmax 0.05] [--max-steps 200]
+        \\              [--charge-complex Q] [--charge-pocket Q] [--charge-ligand Q]
+        \\              [--spin-complex S] [--spin-pocket S] [--spin-ligand S]
+        \\              [--out-json result.json] [--cpu|--gpu]
+        \\
+    , .{build_options.version});
+}
+
+fn nextArg(args: []const []const u8, i: *usize) ![]const u8 {
+    if (i.* + 1 >= args.len) return error.MissingArgValue;
+    i.* += 1;
+    return args[i.*];
+}
+
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(allocator);
+    defer allocator.free(args);
+
+    if (args.len < 2) {
+        printUsage();
+        return;
+    }
+    const cmd = args[1];
+    if (std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "--help")) {
+        printUsage();
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "--version")) {
+        std.debug.print("zmlip {s}\n", .{build_options.version});
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "eval")) {
+        try cmdEval(allocator, io, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "relax")) {
+        try cmdRelax(allocator, io, args[2..]);
+    } else if (std.mem.eql(u8, cmd, "bind")) {
+        try cmdBind(allocator, io, args[2..]);
+    } else {
+        std.debug.print("Unknown subcommand: {s}\n", .{cmd});
+        printUsage();
+        return error.InvalidSubcommand;
+    }
+}
+
+fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    var input_path: ?[]const u8 = null;
+    var weights_path: ?[]const u8 = null;
+    var charge_opt: ?f32 = null;
+    var spin: f32 = 1.0;
+    var show_forces = false;
+    var show_conf = false;
+    var json_out = false;
+    var backend: zmlip.orb.Backend = .auto;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--input")) {
+            input_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--weights")) {
+            weights_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--charge")) {
+            charge_opt = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--spin")) {
+            spin = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--forces")) {
+            show_forces = true;
+        } else if (std.mem.eql(u8, a, "--confidence")) {
+            show_conf = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json_out = true;
+        } else if (std.mem.eql(u8, a, "--cpu")) {
+            backend = .cpu;
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            backend = .gpu;
+        } else {
+            std.debug.print("Unknown flag for eval: {s}\n", .{a});
+            return error.InvalidFlag;
+        }
+    }
+
+    const inp = input_path orelse return error.MissingInput;
+    const wp = weights_path orelse return error.MissingWeights;
+
+    var struc = try zmlip.structure_io.readStructureFile(allocator, io, inp);
+    defer struc.deinit();
+    const arr = try struc.toArrays(allocator);
+    defer allocator.free(arr.atomic_numbers);
+    defer allocator.free(arr.coords);
+    defer allocator.free(arr.backbone_mask);
+
+    const charge: f32 = charge_opt orelse @floatFromInt(struc.sumFormalCharge());
+
+    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    defer model.deinit();
+
+    var res = try model.eval(arr.atomic_numbers, arr.coords, .{
+        .total_charge = charge,
+        .spin_multiplicity = spin,
+        .compute_forces = show_forces,
+        .compute_confidence = show_conf,
+    });
+    defer res.deinit();
+
+    var out_buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &out_buf);
+    const w = &fw.interface;
+
+    if (json_out) {
+        try w.print(
+            "{{\"model_type\":\"{s}\",\"backend\":\"{s}\",\"n_atoms\":{d},\"n_edges\":{d},\"charge\":{d:.3},\"spin\":{d:.3},\"energy_ev\":{d:.8},\"interaction_energy_ev\":{d:.8},\"reference_energy_ev\":{d:.8},\"zbl_energy_ev\":{d:.8},\"elapsed_ms\":{d:.3}",
+            .{ @tagName(model.cfg.model_type), model.backendName(), arr.atomic_numbers.len, res.n_edges, charge, spin, res.energy_ev, res.interaction_energy_ev, res.reference_energy_ev, res.zbl_energy_ev, res.elapsed_ms },
+        );
+        if (show_forces) {
+            try w.print(",\"fmax_ev_a\":{d:.8},\"forces\":[", .{res.fmax()});
+            for (0..arr.atomic_numbers.len) |idx| {
+                if (idx > 0) try w.writeByte(',');
+                try w.print("[{d:.8},{d:.8},{d:.8}]", .{
+                    res.forces[idx * 3 + 0],
+                    res.forces[idx * 3 + 1],
+                    res.forces[idx * 3 + 2],
+                });
+            }
+            try w.writeByte(']');
+        }
+        try w.writeAll("}\n");
+        try w.flush();
+        return;
+    }
+
+    try w.print("Model:   orb-v3 ({s})  Backend: {s}\n", .{ @tagName(model.cfg.model_type), model.backendName() });
+    try w.print("Input:   {s} ({d} atoms, {d} edges, Q={d:.1}, S={d:.1})\n", .{ inp, arr.atomic_numbers.len, res.n_edges, charge, spin });
+    try w.print("Energy:  {d:.6} eV ({d:.3} kcal/mol)\n", .{ res.energy_ev, res.energy_ev * ev_to_kcal });
+    try w.print("  int:   {d:.6} eV  |  ref: {d:.6} eV  |  zbl: {d:.6} eV\n", .{ res.interaction_energy_ev, res.reference_energy_ev, res.zbl_energy_ev });
+    try w.print("Time:    {d:.2} ms\n", .{res.elapsed_ms});
+    if (show_forces) {
+        try w.print("fmax:    {d:.6} eV/A\n", .{res.fmax()});
+        const show_n = @min(arr.atomic_numbers.len, @as(usize, 20));
+        for (0..show_n) |idx| {
+            try w.print("  atom {d:4} (Z={d:2}): [{d:10.6}, {d:10.6}, {d:10.6}] eV/A\n", .{
+                idx,
+                arr.atomic_numbers[idx],
+                res.forces[idx * 3 + 0],
+                res.forces[idx * 3 + 1],
+                res.forces[idx * 3 + 2],
+            });
+        }
+        if (arr.atomic_numbers.len > show_n) {
+            try w.print("  ... ({d} more atoms; use --json for full force array)\n", .{arr.atomic_numbers.len - show_n});
+        }
+    }
+    try w.flush();
+}
+
+fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    var input_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var weights_path: ?[]const u8 = null;
+    var fmax: f32 = 0.05;
+    var max_steps: usize = 200;
+    var freeze_backbone = false;
+    var charge_opt: ?f32 = null;
+    var spin: f32 = 1.0;
+    var verbose = false;
+    var backend: zmlip.orb.Backend = .auto;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--input")) {
+            input_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--out")) {
+            out_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--weights")) {
+            weights_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--fmax")) {
+            fmax = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--max-steps")) {
+            max_steps = try std.fmt.parseInt(usize, try nextArg(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--freeze-backbone")) {
+            freeze_backbone = true;
+        } else if (std.mem.eql(u8, a, "--charge")) {
+            charge_opt = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--spin")) {
+            spin = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--verbose")) {
+            verbose = true;
+        } else if (std.mem.eql(u8, a, "--cpu")) {
+            backend = .cpu;
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            backend = .gpu;
+        } else {
+            std.debug.print("Unknown flag for relax: {s}\n", .{a});
+            return error.InvalidFlag;
+        }
+    }
+
+    const inp = input_path orelse return error.MissingInput;
+    const outp = out_path orelse return error.MissingOut;
+    const wp = weights_path orelse return error.MissingWeights;
+
+    var struc = try zmlip.structure_io.readStructureFile(allocator, io, inp);
+    defer struc.deinit();
+    const arr = try struc.toArrays(allocator);
+    defer allocator.free(arr.atomic_numbers);
+    defer allocator.free(arr.coords);
+    defer allocator.free(arr.backbone_mask);
+    const charge: f32 = charge_opt orelse @floatFromInt(struc.sumFormalCharge());
+
+    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    defer model.deinit();
+
+    var opt = try zmlip.lbfgs.relax(allocator, &model, arr.atomic_numbers, arr.coords, .{
+        .fmax = fmax,
+        .max_steps = max_steps,
+        .total_charge = charge,
+        .spin_multiplicity = spin,
+        .fixed_mask = if (freeze_backbone) arr.backbone_mask else null,
+        .verbose = verbose,
+    });
+    defer opt.deinit();
+
+    var comment_buf: [256]u8 = undefined;
+    const comment = try std.fmt.bufPrint(&comment_buf, "zmlip relaxed E={d:.6} eV fmax={d:.4} eV/A steps={d}", .{
+        opt.final_energy_ev, opt.final_fmax, opt.steps,
+    });
+    if (std.ascii.endsWithIgnoreCase(outp, ".cif") or std.ascii.endsWithIgnoreCase(outp, ".mmcif")) {
+        struc.updateCoords(opt.coords);
+        try zmlip.structure_io.writeCifFile(allocator, io, outp, &struc);
+    } else {
+        try zmlip.structure_io.writeXyzFile(allocator, io, outp, arr.atomic_numbers, opt.coords, comment);
+    }
+
+    std.debug.print(
+        "Relaxed {s} -> {s} ({s}, {d} steps, converged={any})\n  E: {d:.6} -> {d:.6} eV (dE={d:.3} kcal/mol)\n  fmax: {d:.4} -> {d:.4} eV/A\n",
+        .{
+            inp,
+            outp,
+            model.backendName(),
+            opt.steps,
+            opt.converged,
+            opt.initial_energy_ev,
+            opt.final_energy_ev,
+            (opt.final_energy_ev - opt.initial_energy_ev) * ev_to_kcal,
+            opt.initial_fmax,
+            opt.final_fmax,
+        },
+    );
+}
+
+fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    var complex_path: ?[]const u8 = null;
+    var ligand_sel: ?[]const u8 = null;
+    var weights_path: ?[]const u8 = null;
+    var pocket_radius: f32 = 8.0;
+    var do_relax = false;
+    var fmax: f32 = 0.05;
+    var max_steps: usize = 200;
+    var q_complex: ?f32 = null;
+    var q_pocket: ?f32 = null;
+    var q_ligand: ?f32 = null;
+    var s_complex: f32 = 1.0;
+    var s_pocket: f32 = 1.0;
+    var s_ligand: f32 = 1.0;
+    var out_json: ?[]const u8 = null;
+    var backend: zmlip.orb.Backend = .auto;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--complex")) {
+            complex_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--ligand-chain")) {
+            ligand_sel = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--weights")) {
+            weights_path = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--pocket-radius")) {
+            pocket_radius = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--relax")) {
+            do_relax = true;
+        } else if (std.mem.eql(u8, a, "--fmax")) {
+            fmax = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--max-steps")) {
+            max_steps = try std.fmt.parseInt(usize, try nextArg(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--charge-complex")) {
+            q_complex = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--charge-pocket")) {
+            q_pocket = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--charge-ligand")) {
+            q_ligand = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--spin-complex")) {
+            s_complex = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--spin-pocket")) {
+            s_pocket = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--spin-ligand")) {
+            s_ligand = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--out-json")) {
+            out_json = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--cpu")) {
+            backend = .cpu;
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            backend = .gpu;
+        } else {
+            std.debug.print("Unknown flag for bind: {s}\n", .{a});
+            return error.InvalidFlag;
+        }
+    }
+
+    const cp = complex_path orelse return error.MissingComplex;
+    const lsel = ligand_sel orelse return error.MissingLigandChain;
+    const wp = weights_path orelse return error.MissingWeights;
+
+    var full = try zmlip.structure_io.readStructureFile(allocator, io, cp);
+    defer full.deinit();
+    var split = try zmlip.structure_io.extractPocket(allocator, &full, lsel, pocket_radius);
+    defer split.deinit();
+
+    const c_arr = try split.complex.toArrays(allocator);
+    defer allocator.free(c_arr.atomic_numbers);
+    defer allocator.free(c_arr.coords);
+    defer allocator.free(c_arr.backbone_mask);
+    const p_arr = try split.pocket.toArrays(allocator);
+    defer allocator.free(p_arr.atomic_numbers);
+    defer allocator.free(p_arr.coords);
+    defer allocator.free(p_arr.backbone_mask);
+    const l_arr = try split.ligand.toArrays(allocator);
+    defer allocator.free(l_arr.atomic_numbers);
+    defer allocator.free(l_arr.coords);
+    defer allocator.free(l_arr.backbone_mask);
+
+    const qc: f32 = q_complex orelse @floatFromInt(split.complex.sumFormalCharge());
+    const qp: f32 = q_pocket orelse @floatFromInt(split.pocket.sumFormalCharge());
+    const ql: f32 = q_ligand orelse @floatFromInt(split.ligand.sumFormalCharge());
+
+    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    defer model.deinit();
+
+    const complex_coords = try allocator.dupe(f32, c_arr.coords);
+    defer allocator.free(complex_coords);
+    const lig_bound_coords = try allocator.dupe(f32, l_arr.coords);
+    defer allocator.free(lig_bound_coords);
+
+    var e_complex: f64 = 0.0;
+    var e_pocket: f64 = 0.0;
+    var e_lig_bound: f64 = 0.0;
+    var e_lig_free: f64 = 0.0;
+
+    if (do_relax) {
+        // Freeze receptor backbone during complex relaxation
+        const fixed = try allocator.alloc(bool, c_arr.atomic_numbers.len);
+        defer allocator.free(fixed);
+        for (0..fixed.len) |idx| fixed[idx] = !split.is_ligand[idx] and c_arr.backbone_mask[idx];
+        var rc = try zmlip.lbfgs.relax(allocator, &model, c_arr.atomic_numbers, c_arr.coords, .{
+            .fmax = fmax,
+            .max_steps = max_steps,
+            .total_charge = qc,
+            .spin_multiplicity = s_complex,
+            .fixed_mask = fixed,
+        });
+        defer rc.deinit();
+        @memcpy(complex_coords, rc.coords);
+        e_complex = rc.final_energy_ev;
+
+        // Extract relaxed pocket and bound ligand poses from relaxed complex
+        var pi: usize = 0;
+        var li: usize = 0;
+        for (0..split.is_ligand.len) |idx| {
+            if (split.is_ligand[idx]) {
+                lig_bound_coords[li * 3 + 0] = complex_coords[idx * 3 + 0];
+                lig_bound_coords[li * 3 + 1] = complex_coords[idx * 3 + 1];
+                lig_bound_coords[li * 3 + 2] = complex_coords[idx * 3 + 2];
+                li += 1;
+            } else {
+                p_arr.coords[pi * 3 + 0] = complex_coords[idx * 3 + 0];
+                p_arr.coords[pi * 3 + 1] = complex_coords[idx * 3 + 1];
+                p_arr.coords[pi * 3 + 2] = complex_coords[idx * 3 + 2];
+                pi += 1;
+            }
+        }
+
+        var rl = try zmlip.lbfgs.relax(allocator, &model, l_arr.atomic_numbers, lig_bound_coords, .{
+            .fmax = fmax,
+            .max_steps = max_steps,
+            .total_charge = ql,
+            .spin_multiplicity = s_ligand,
+        });
+        defer rl.deinit();
+        e_lig_free = rl.final_energy_ev;
+
+        var ep_res = try model.eval(p_arr.atomic_numbers, p_arr.coords, .{ .total_charge = qp, .spin_multiplicity = s_pocket, .compute_forces = false });
+        defer ep_res.deinit();
+        e_pocket = ep_res.energy_ev;
+        var elb_res = try model.eval(l_arr.atomic_numbers, lig_bound_coords, .{ .total_charge = ql, .spin_multiplicity = s_ligand, .compute_forces = false });
+        defer elb_res.deinit();
+        e_lig_bound = elb_res.energy_ev;
+    } else {
+        var ec = try model.eval(c_arr.atomic_numbers, complex_coords, .{ .total_charge = qc, .spin_multiplicity = s_complex, .compute_forces = false });
+        defer ec.deinit();
+        e_complex = ec.energy_ev;
+        var ep = try model.eval(p_arr.atomic_numbers, p_arr.coords, .{ .total_charge = qp, .spin_multiplicity = s_pocket, .compute_forces = false });
+        defer ep.deinit();
+        e_pocket = ep.energy_ev;
+        var elb = try model.eval(l_arr.atomic_numbers, lig_bound_coords, .{ .total_charge = ql, .spin_multiplicity = s_ligand, .compute_forces = false });
+        defer elb.deinit();
+        e_lig_bound = elb.energy_ev;
+        e_lig_free = e_lig_bound; // Without --relax, free == bound pose (strain = 0)
+    }
+
+    const de_int_ev = e_complex - e_pocket - e_lig_bound;
+    const de_strain_ev = e_lig_bound - e_lig_free;
+    const de_bind_ev = e_complex - e_pocket - e_lig_free;
+
+    // Empirical Eisenberg-McLachlan SASA solvation term via zchem.sasa
+    const sasa_c = try zmlip.structure_io.computeSasaSolvationKcal(allocator, c_arr.atomic_numbers, complex_coords);
+    const sasa_p = try zmlip.structure_io.computeSasaSolvationKcal(allocator, p_arr.atomic_numbers, p_arr.coords);
+    const sasa_l = try zmlip.structure_io.computeSasaSolvationKcal(allocator, l_arr.atomic_numbers, lig_bound_coords);
+    const dg_solv_kcal = sasa_c.g_solv_kcal - sasa_p.g_solv_kcal - sasa_l.g_solv_kcal;
+    const d_sasa = sasa_c.total_sasa - sasa_p.total_sasa - sasa_l.total_sasa;
+    const dg_est_kcal = de_bind_ev * ev_to_kcal + dg_solv_kcal;
+
+    var out_buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &out_buf);
+    const w = &fw.interface;
+
+    try w.print("zmlip bind | model: orb-v3 ({s}) | backend: {s}\n", .{ @tagName(model.cfg.model_type), model.backendName() });
+    try w.print("Complex: {s} | Ligand selector: {s} | Pocket radius: {d:.1} A | Relax: {any}\n", .{ cp, lsel, pocket_radius, do_relax });
+    try w.print("Atoms:   complex={d}  pocket={d}  ligand={d}  |  dSASA={d:.2} A^2\n", .{
+        c_arr.atomic_numbers.len, p_arr.atomic_numbers.len, l_arr.atomic_numbers.len, d_sasa,
+    });
+    try w.writeAll("\nComponent            |           eV |     kcal/mol\n");
+    try w.writeAll("---------------------+--------------+-------------\n");
+    try w.print("E_complex            | {d:12.4} | {d:12.2}\n", .{ e_complex, e_complex * ev_to_kcal });
+    try w.print("E_pocket             | {d:12.4} | {d:12.2}\n", .{ e_pocket, e_pocket * ev_to_kcal });
+    try w.print("E_ligand_bound       | {d:12.4} | {d:12.2}\n", .{ e_lig_bound, e_lig_bound * ev_to_kcal });
+    try w.print("E_ligand_free        | {d:12.4} | {d:12.2}\n", .{ e_lig_free, e_lig_free * ev_to_kcal });
+    try w.writeAll("---------------------+--------------+-------------\n");
+    try w.print("dE_int               | {d:12.4} | {d:12.2}\n", .{ de_int_ev, de_int_ev * ev_to_kcal });
+    try w.print("dE_strain            | {d:12.4} | {d:12.2}\n", .{ de_strain_ev, de_strain_ev * ev_to_kcal });
+    try w.print("dE_bind (gas-phase)  | {d:12.4} | {d:12.2}\n", .{ de_bind_ev, de_bind_ev * ev_to_kcal });
+    try w.print("dG_solv (SASA EM)    | {d:12.4} | {d:12.2}\n", .{ dg_solv_kcal / ev_to_kcal, dg_solv_kcal });
+    try w.print("dG_est (ML-GBSA)     | {d:12.4} | {d:12.2}\n", .{ dg_est_kcal / ev_to_kcal, dg_est_kcal });
+    try w.writeAll(
+        \\
+        \\CAVEAT: dE_bind is a gas-phase potential energy difference. dG_est (ML-GBSA) is a
+        \\single-structure approximation using Eisenberg-McLachlan SASA solvation that omits
+        \\conformational/vibrational entropy (-TdS), explicit solvent/bridging waters, and
+        \\protonation/tautomer equilibria. It is NOT a substitute for rigorous FEP/TI free energies.
+        \\
+    );
+    try w.flush();
+
+    if (out_json) |jp| {
+        const json = try std.fmt.allocPrint(allocator,
+            \\{{
+            \\  "model_type": "{s}",
+            \\  "backend": "{s}",
+            \\  "complex": "{s}",
+            \\  "ligand_selector": "{s}",
+            \\  "pocket_radius_angstrom": {d:.2},
+            \\  "relaxed": {any},
+            \\  "n_atoms_complex": {d},
+            \\  "n_atoms_pocket": {d},
+            \\  "n_atoms_ligand": {d},
+            \\  "delta_sasa_angstrom2": {d:.4},
+            \\  "e_complex_ev": {d:.8},
+            \\  "e_pocket_ev": {d:.8},
+            \\  "e_ligand_bound_ev": {d:.8},
+            \\  "e_ligand_free_ev": {d:.8},
+            \\  "de_int_ev": {d:.8},
+            \\  "de_strain_ev": {d:.8},
+            \\  "de_bind_ev": {d:.8},
+            \\  "de_int_kcal_mol": {d:.4},
+            \\  "de_strain_kcal_mol": {d:.4},
+            \\  "de_bind_kcal_mol": {d:.4},
+            \\  "dg_solv_sasa_kcal_mol": {d:.4},
+            \\  "dg_est_ml_gbsa_kcal_mol": {d:.4}
+            \\}}
+            \\
+        , .{
+            @tagName(model.cfg.model_type),
+            model.backendName(),
+            cp,
+            lsel,
+            pocket_radius,
+            do_relax,
+            c_arr.atomic_numbers.len,
+            p_arr.atomic_numbers.len,
+            l_arr.atomic_numbers.len,
+            d_sasa,
+            e_complex,
+            e_pocket,
+            e_lig_bound,
+            e_lig_free,
+            de_int_ev,
+            de_strain_ev,
+            de_bind_ev,
+            de_int_ev * ev_to_kcal,
+            de_strain_ev * ev_to_kcal,
+            de_bind_ev * ev_to_kcal,
+            dg_solv_kcal,
+            dg_est_kcal,
+        });
+        defer allocator.free(json);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = jp, .data = json });
+    }
+}

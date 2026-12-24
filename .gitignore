@@ -1,0 +1,17 @@
+.zig-cache/
+zig-out/
+weights/
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.npy
+*.npz
+*.cif
+*.pdb
+*.xyz
+*.sdf
+result.json
+__pycache__/
+*.pyc
+.DS_Store
