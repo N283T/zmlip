@@ -147,6 +147,27 @@ fn isPolymerComp(comp: []const u8) bool {
     return false;
 }
 
+pub fn makeAtomPublic(
+    is_het: bool,
+    element: u8,
+    formal_charge: i8,
+    atom_name: []const u8,
+    comp_id: []const u8,
+    chain_id: []const u8,
+    resseq: i32,
+    ins_code: u8,
+    pos: [3]f32,
+) Atom {
+    return makeAtom(is_het, element, formal_charge, atom_name, comp_id, chain_id, resseq, ins_code, pos);
+}
+
+pub fn mergeStructures(allocator: Allocator, a: *const Structure, b: *const Structure) !Structure {
+    const out = try allocator.alloc(Atom, a.atoms.len + b.atoms.len);
+    @memcpy(out[0..a.atoms.len], a.atoms);
+    @memcpy(out[a.atoms.len..], b.atoms);
+    return .{ .allocator = allocator, .atoms = out };
+}
+
 fn makeAtom(
     is_het: bool,
     element: u8,

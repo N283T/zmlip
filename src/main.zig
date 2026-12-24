@@ -11,15 +11,15 @@ const ev_to_kcal = zmlip.orb.ev_to_kcal_mol;
 
 fn printUsage() void {
     std.debug.print(
-        \\zmlip {s} - Pure-Zig orb-v3 (Orb-Mol) MLIP engine
+        \\zmlip {s} - Pure-Zig MLIP engine (orb-v3, AIMNet2, Egret-1S / MACE-OFF23-small)
         \\
         \\Usage:
-        \\  zmlip eval  --input <mol.xyz|mol.sdf|complex.cif|complex.pdb> --weights <orb.safetensors>
-        \\              [--charge Q] [--spin S] [--forces] [--confidence] [--cpu|--gpu] [--json]
-        \\  zmlip relax --input <in> --out <out.xyz|out.cif> --weights <orb.safetensors>
-        \\              [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--cpu|--gpu] [--verbose]
-        \\  zmlip bind  --complex <complex.cif|complex.pdb> --ligand-chain <chain|resname> --weights <orb.safetensors>
-        \\              [--pocket-radius 8.0] [--relax] [--fmax 0.05] [--max-steps 200]
+        \\  zmlip eval  --input <mol.xyz|mol.sdf|complex.cif|complex.pdb> --weights <model.safetensors>
+        \\              [--charge Q] [--spin S] [--forces] [--confidence] [--protonate] [--ph 7.4] [--zhyd PATH] [--cpu|--gpu] [--json]
+        \\  zmlip relax --input <in> --out <out.xyz|out.cif> --weights <model.safetensors>
+        \\              [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--protonate] [--ph 7.4] [--zhyd PATH] [--cpu|--gpu] [--verbose]
+        \\  zmlip bind  --complex <complex.cif|complex.pdb> [--ligand-chain <chain|resname> | --ligand-sdf <lig.sdf>] --weights <model.safetensors>
+        \\              [--pocket-radius 8.0] [--protonate] [--ph 7.4] [--zhyd PATH] [--relax] [--fmax 0.05] [--max-steps 200]
         \\              [--charge-complex Q] [--charge-pocket Q] [--charge-ligand Q]
         \\              [--spin-complex S] [--spin-pocket S] [--spin-ligand S]
         \\              [--out-json result.json] [--cpu|--gpu]
@@ -74,6 +74,9 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     var show_forces = false;
     var show_conf = false;
     var json_out = false;
+    var do_protonate = false;
+    var ph: f32 = 7.4;
+    var zhyd_path: ?[]const u8 = null;
     var backend: zmlip.orb.Backend = .auto;
 
     var i: usize = 0;
@@ -91,6 +94,12 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             show_forces = true;
         } else if (std.mem.eql(u8, a, "--confidence")) {
             show_conf = true;
+        } else if (std.mem.eql(u8, a, "--protonate")) {
+            do_protonate = true;
+        } else if (std.mem.eql(u8, a, "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--zhyd")) {
+            zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--json")) {
             json_out = true;
         } else if (std.mem.eql(u8, a, "--cpu")) {
@@ -106,7 +115,20 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     const inp = input_path orelse return error.MissingInput;
     const wp = weights_path orelse return error.MissingWeights;
 
-    var struc = try zmlip.structure_io.readStructureFile(allocator, io, inp);
+    var struc = if (do_protonate) blk: {
+        if (std.ascii.endsWithIgnoreCase(inp, ".sdf") or std.ascii.endsWithIgnoreCase(inp, ".mol")) {
+            break :blk try zmlip.protonate.loadProtonatedSdf(allocator, io, inp, "LIG", "A");
+        } else if (std.ascii.endsWithIgnoreCase(inp, ".xyz")) {
+            std.debug.print("zmlip: --protonate skipped for XYZ input (no bond topology)\n", .{});
+            break :blk try zmlip.structure_io.readStructureFile(allocator, io, inp);
+        } else {
+            const pr = try zmlip.protonate.protonateWithZhyd(allocator, io, inp, .{ .ph = ph, .zhyd_path = zhyd_path });
+            if (!json_out) {
+                std.debug.print("zhyd: {d} H atoms present, {d} charged sites (net Q={d})\n", .{ pr.n_hydrogens_added, pr.n_charged_sites, pr.total_formal_charge });
+            }
+            break :blk pr.structure;
+        }
+    } else try zmlip.structure_io.readStructureFile(allocator, io, inp);
     defer struc.deinit();
     const arr = try struc.toArrays(allocator);
     defer allocator.free(arr.atomic_numbers);
@@ -115,7 +137,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 
     const charge: f32 = charge_opt orelse @floatFromInt(struc.sumFormalCharge());
 
-    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    var model = try zmlip.model.Model.load(allocator, wp, backend);
     defer model.deinit();
 
     var res = try model.eval(arr.atomic_numbers, arr.coords, .{
@@ -133,7 +155,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     if (json_out) {
         try w.print(
             "{{\"model_type\":\"{s}\",\"backend\":\"{s}\",\"n_atoms\":{d},\"n_edges\":{d},\"charge\":{d:.3},\"spin\":{d:.3},\"energy_ev\":{d:.8},\"interaction_energy_ev\":{d:.8},\"reference_energy_ev\":{d:.8},\"zbl_energy_ev\":{d:.8},\"elapsed_ms\":{d:.3}",
-            .{ @tagName(model.cfg.model_type), model.backendName(), arr.atomic_numbers.len, res.n_edges, charge, spin, res.energy_ev, res.interaction_energy_ev, res.reference_energy_ev, res.zbl_energy_ev, res.elapsed_ms },
+            .{ model.modelTypeLabel(), model.backendName(), arr.atomic_numbers.len, res.n_edges, charge, spin, res.energy_ev, res.interaction_energy_ev, res.reference_energy_ev, res.zbl_energy_ev, res.elapsed_ms },
         );
         if (show_forces) {
             try w.print(",\"fmax_ev_a\":{d:.8},\"forces\":[", .{res.fmax()});
@@ -152,7 +174,7 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         return;
     }
 
-    try w.print("Model:   orb-v3 ({s})  Backend: {s}\n", .{ @tagName(model.cfg.model_type), model.backendName() });
+    try w.print("Model:   {s}  Backend: {s}\n", .{ model.modelTypeLabel(), model.backendName() });
     try w.print("Input:   {s} ({d} atoms, {d} edges, Q={d:.1}, S={d:.1})\n", .{ inp, arr.atomic_numbers.len, res.n_edges, charge, spin });
     try w.print("Energy:  {d:.6} eV ({d:.3} kcal/mol)\n", .{ res.energy_ev, res.energy_ev * ev_to_kcal });
     try w.print("  int:   {d:.6} eV  |  ref: {d:.6} eV  |  zbl: {d:.6} eV\n", .{ res.interaction_energy_ev, res.reference_energy_ev, res.zbl_energy_ev });
@@ -186,6 +208,9 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var charge_opt: ?f32 = null;
     var spin: f32 = 1.0;
     var verbose = false;
+    var do_protonate = false;
+    var ph: f32 = 7.4;
+    var zhyd_path: ?[]const u8 = null;
     var backend: zmlip.orb.Backend = .auto;
 
     var i: usize = 0;
@@ -207,6 +232,12 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             charge_opt = try std.fmt.parseFloat(f32, try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--spin")) {
             spin = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--protonate")) {
+            do_protonate = true;
+        } else if (std.mem.eql(u8, a, "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--zhyd")) {
+            zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--verbose")) {
             verbose = true;
         } else if (std.mem.eql(u8, a, "--cpu")) {
@@ -223,7 +254,18 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const outp = out_path orelse return error.MissingOut;
     const wp = weights_path orelse return error.MissingWeights;
 
-    var struc = try zmlip.structure_io.readStructureFile(allocator, io, inp);
+    var struc = if (do_protonate) blk: {
+        if (std.ascii.endsWithIgnoreCase(inp, ".sdf") or std.ascii.endsWithIgnoreCase(inp, ".mol")) {
+            break :blk try zmlip.protonate.loadProtonatedSdf(allocator, io, inp, "LIG", "A");
+        } else if (std.ascii.endsWithIgnoreCase(inp, ".xyz")) {
+            std.debug.print("zmlip: --protonate skipped for XYZ input (no bond topology)\n", .{});
+            break :blk try zmlip.structure_io.readStructureFile(allocator, io, inp);
+        } else {
+            const pr = try zmlip.protonate.protonateWithZhyd(allocator, io, inp, .{ .ph = ph, .zhyd_path = zhyd_path });
+            std.debug.print("zhyd: {d} H atoms present, {d} charged sites (net Q={d})\n", .{ pr.n_hydrogens_added, pr.n_charged_sites, pr.total_formal_charge });
+            break :blk pr.structure;
+        }
+    } else try zmlip.structure_io.readStructureFile(allocator, io, inp);
     defer struc.deinit();
     const arr = try struc.toArrays(allocator);
     defer allocator.free(arr.atomic_numbers);
@@ -231,7 +273,7 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer allocator.free(arr.backbone_mask);
     const charge: f32 = charge_opt orelse @floatFromInt(struc.sumFormalCharge());
 
-    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    var model = try zmlip.model.Model.load(allocator, wp, backend);
     defer model.deinit();
 
     var opt = try zmlip.lbfgs.relax(allocator, &model, arr.atomic_numbers, arr.coords, .{
@@ -275,8 +317,12 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     var complex_path: ?[]const u8 = null;
     var ligand_sel: ?[]const u8 = null;
+    var ligand_sdf: ?[]const u8 = null;
     var weights_path: ?[]const u8 = null;
     var pocket_radius: f32 = 8.0;
+    var do_protonate = false;
+    var ph: f32 = 7.4;
+    var zhyd_path: ?[]const u8 = null;
     var do_relax = false;
     var fmax: f32 = 0.05;
     var max_steps: usize = 200;
@@ -296,10 +342,18 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             complex_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--ligand-chain")) {
             ligand_sel = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--ligand-sdf")) {
+            ligand_sdf = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--weights")) {
             weights_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--pocket-radius")) {
             pocket_radius = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--protonate")) {
+            do_protonate = true;
+        } else if (std.mem.eql(u8, a, "--ph")) {
+            ph = try std.fmt.parseFloat(f32, try nextArg(args, &i));
+        } else if (std.mem.eql(u8, a, "--zhyd")) {
+            zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--relax")) {
             do_relax = true;
         } else if (std.mem.eql(u8, a, "--fmax")) {
@@ -331,12 +385,40 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     }
 
     const cp = complex_path orelse return error.MissingComplex;
-    const lsel = ligand_sel orelse return error.MissingLigandChain;
+    const lsel = ligand_sel orelse (if (ligand_sdf != null) "ZLG" else return error.MissingLigandChain);
     const wp = weights_path orelse return error.MissingWeights;
 
-    var full = try zmlip.structure_io.readStructureFile(allocator, io, cp);
-    defer full.deinit();
-    var split = try zmlip.structure_io.extractPocket(allocator, &full, lsel, pocket_radius);
+    var rec_or_full = if (do_protonate) blk: {
+        const pr = try zmlip.protonate.protonateWithZhyd(allocator, io, cp, .{
+            .ph = ph,
+            .zhyd_path = zhyd_path,
+            .ligand_sdf = null, // SDF ligand is protonated via zchem below when --ligand-sdf is set
+        });
+        std.debug.print("zhyd: protonated receptor ({d} H atoms, {d} charged sites, net Q={d})\n", .{
+            pr.n_hydrogens_added, pr.n_charged_sites, pr.total_formal_charge,
+        });
+        break :blk pr.structure;
+    } else try zmlip.structure_io.readStructureFile(allocator, io, cp);
+    defer rec_or_full.deinit();
+
+    var merged_opt: ?zmlip.structure_io.Structure = null;
+    defer if (merged_opt) |*m| m.deinit();
+    const full_ptr: *const zmlip.structure_io.Structure = if (ligand_sdf) |sdf_path| blk: {
+        var lig_s = if (do_protonate)
+            try zmlip.protonate.loadProtonatedSdf(allocator, io, sdf_path, lsel, lsel)
+        else blk2: {
+            const s = try zmlip.structure_io.readStructureFile(allocator, io, sdf_path);
+            for (s.atoms) |*a| {
+                a.* = zmlip.structure_io.makeAtomPublic(true, a.element, a.formal_charge, a.atomName(), lsel, lsel, 1, ' ', a.pos);
+            }
+            break :blk2 s;
+        };
+        defer lig_s.deinit();
+        merged_opt = try zmlip.structure_io.mergeStructures(allocator, &rec_or_full, &lig_s);
+        break :blk &merged_opt.?;
+    } else &rec_or_full;
+
+    var split = try zmlip.structure_io.extractPocket(allocator, full_ptr, lsel, pocket_radius);
     defer split.deinit();
 
     const c_arr = try split.complex.toArrays(allocator);
@@ -355,8 +437,17 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     const qc: f32 = q_complex orelse @floatFromInt(split.complex.sumFormalCharge());
     const qp: f32 = q_pocket orelse @floatFromInt(split.pocket.sumFormalCharge());
     const ql: f32 = q_ligand orelse @floatFromInt(split.ligand.sumFormalCharge());
+    if (!do_protonate) {
+        var nh: usize = 0;
+        for (c_arr.atomic_numbers) |z| {
+            if (z == 1) nh += 1;
+        }
+        if (nh == 0) {
+            std.debug.print("zmlip: hint: complex pocket has 0 hydrogens; pass --protonate for physically valid MLIP energies\n", .{});
+        }
+    }
 
-    var model = try zmlip.orb.OrbModel.load(allocator, wp, backend);
+    var model = try zmlip.model.Model.load(allocator, wp, backend);
     defer model.deinit();
 
     const complex_coords = try allocator.dupe(f32, c_arr.coords);
@@ -446,10 +537,10 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     var fw = std.Io.File.stdout().writer(io, &out_buf);
     const w = &fw.interface;
 
-    try w.print("zmlip bind | model: orb-v3 ({s}) | backend: {s}\n", .{ @tagName(model.cfg.model_type), model.backendName() });
-    try w.print("Complex: {s} | Ligand selector: {s} | Pocket radius: {d:.1} A | Relax: {any}\n", .{ cp, lsel, pocket_radius, do_relax });
-    try w.print("Atoms:   complex={d}  pocket={d}  ligand={d}  |  dSASA={d:.2} A^2\n", .{
-        c_arr.atomic_numbers.len, p_arr.atomic_numbers.len, l_arr.atomic_numbers.len, d_sasa,
+    try w.print("zmlip bind | model: {s} | backend: {s}\n", .{ model.modelTypeLabel(), model.backendName() });
+    try w.print("Complex: {s} | Ligand selector: {s} | Pocket radius: {d:.1} A | Protonated: {any} | Relax: {any}\n", .{ cp, lsel, pocket_radius, do_protonate, do_relax });
+    try w.print("Atoms:   complex={d}  pocket={d}  ligand={d}  |  Q=(c:{d:.0}, p:{d:.0}, l:{d:.0})  |  dSASA={d:.2} A^2\n", .{
+        c_arr.atomic_numbers.len, p_arr.atomic_numbers.len, l_arr.atomic_numbers.len, qc, qp, ql, d_sasa,
     });
     try w.writeAll("\nComponent            |           eV |     kcal/mol\n");
     try w.writeAll("---------------------+--------------+-------------\n");
@@ -481,7 +572,12 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             \\  "complex": "{s}",
             \\  "ligand_selector": "{s}",
             \\  "pocket_radius_angstrom": {d:.2},
+            \\  "protonated": {any},
+            \\  "ph": {d:.2},
             \\  "relaxed": {any},
+            \\  "q_complex": {d:.2},
+            \\  "q_pocket": {d:.2},
+            \\  "q_ligand": {d:.2},
             \\  "n_atoms_complex": {d},
             \\  "n_atoms_pocket": {d},
             \\  "n_atoms_ligand": {d},
@@ -501,12 +597,17 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             \\}}
             \\
         , .{
-            @tagName(model.cfg.model_type),
+            model.modelTypeLabel(),
             model.backendName(),
             cp,
             lsel,
             pocket_radius,
+            do_protonate,
+            ph,
             do_relax,
+            qc,
+            qp,
+            ql,
             c_arr.atomic_numbers.len,
             p_arr.atomic_numbers.len,
             l_arr.atomic_numbers.len,

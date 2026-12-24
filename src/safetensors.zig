@@ -183,6 +183,27 @@ pub const Store = struct {
         return dst;
     }
 
+    pub fn loadF64Alloc(self: *const Store, allocator: Allocator, name: []const u8) ![]f64 {
+        const info = self.tensors.get(name) orelse return error.MissingTensor;
+        const n = info.numel();
+        const dst = try allocator.alloc(f64, n);
+        errdefer allocator.free(dst);
+        const raw = self.rawBytes(info);
+        switch (info.dtype) {
+            .f64 => {
+                for (0..n) |i| dst[i] = @bitCast(std.mem.readInt(u64, raw[i * 8 ..][0..8], .little));
+            },
+            .f32 => {
+                for (0..n) |i| {
+                    const v: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                    dst[i] = v;
+                }
+            },
+            else => return error.UnsupportedDType,
+        }
+        return dst;
+    }
+
     pub fn copyAsF32(self: *const Store, name: []const u8, dst: []f32) !void {
         const info = self.tensors.get(name) orelse return error.MissingTensor;
         const n = info.numel();

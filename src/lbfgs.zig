@@ -61,7 +61,7 @@ fn dot(a: []const f32, b: []const f32) f64 {
 /// Optimize atomic coordinates in place on a copy using limited-memory BFGS.
 pub fn relax(
     allocator: Allocator,
-    model: *const orb.OrbModel,
+    model: anytype,
     atomic_numbers: []const u8,
     init_coords: []const f32,
     opts: RelaxOptions,
