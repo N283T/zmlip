@@ -198,6 +198,38 @@ const NormParams = extern struct {
     pad: u32 = 0,
 };
 
+const ScaleParams = extern struct {
+    count: u32,
+    scale: f32,
+    pad0: u32 = 0,
+    pad1: u32 = 0,
+};
+
+const MaceMsgParams = extern struct {
+    n_nodes: u32,
+    n_edges: u32,
+    channels: u32,
+    pad: u32 = 0,
+};
+
+const MaceLinSkipParams = extern struct {
+    n_nodes: u32,
+    n_elem: u32,
+    channels: u32,
+    has_skip: u32,
+    inv_avg: f32,
+    pad0: u32 = 0,
+};
+
+const MaceSymParams = extern struct {
+    n_nodes: u32,
+    channels: u32,
+    n_u1: u32,
+    n_u2: u32,
+    n_u3: u32,
+    pad: u32 = 0,
+};
+
 const GraphDimParams = extern struct {
     n_nodes: u32,
     n_edges: u32,
@@ -229,6 +261,38 @@ const shader_source: [:0]const u8 =
     \\    uint n_nodes;
     \\    uint n_edges;
     \\    uint dim;
+    \\    uint pad;
+    \\};
+    \\
+    \\struct ScaleParams {
+    \\    uint count;
+    \\    float scale;
+    \\    uint pad0;
+    \\    uint pad1;
+    \\};
+    \\
+    \\struct MaceMsgParams {
+    \\    uint n_nodes;
+    \\    uint n_edges;
+    \\    uint channels;
+    \\    uint pad;
+    \\};
+    \\
+    \\struct MaceLinSkipParams {
+    \\    uint n_nodes;
+    \\    uint n_elem;
+    \\    uint channels;
+    \\    uint has_skip;
+    \\    float inv_avg;
+    \\    uint pad0;
+    \\};
+    \\
+    \\struct MaceSymParams {
+    \\    uint n_nodes;
+    \\    uint channels;
+    \\    uint n_u1;
+    \\    uint n_u2;
+    \\    uint n_u3;
     \\    uint pad;
     \\};
     \\
@@ -701,6 +765,319 @@ const shader_source: [:0]const u8 =
     \\        dEnv[e] += dra * sr + dsa * ss;
     \\    }
     \\}
+    \\
+    \\// === MACE / Egret-1S kernels (FP32, fastMathEnabled=false, zero atomics) ===
+    \\
+    \\kernel void silu_scaled_fwd(
+    \\    device const float *X [[buffer(0)]],
+    \\    device float *Y [[buffer(1)]],
+    \\    constant ScaleParams &p [[buffer(2)]],
+    \\    uint i [[thread_position_in_grid]]
+    \\) {
+    \\    if (i >= p.count) return;
+    \\    float x = X[i];
+    \\    Y[i] = (x / (1.0f + exp(-x))) * p.scale;
+    \\}
+    \\
+    \\kernel void silu_scaled_bwd(
+    \\    device const float *X [[buffer(0)]],
+    \\    device const float *dY [[buffer(1)]],
+    \\    device float *dX [[buffer(2)]],
+    \\    constant ScaleParams &p [[buffer(3)]],
+    \\    uint i [[thread_position_in_grid]]
+    \\) {
+    \\    if (i >= p.count) return;
+    \\    float x = X[i];
+    \\    float sig = 1.0f / (1.0f + exp(-x));
+    \\    dX[i] = dY[i] * sig * (1.0f + x * (1.0f - sig)) * p.scale;
+    \\}
+    \\
+    \\// Deterministic CSR gather for MACE message passing: msg[t, mf, c] = sum_{e: recv=t} h_up[s, c] * tp_w[e, l, c] * sh[e, mf]
+    \\kernel void mace_msg_fwd(
+    \\    device const float *Hup [[buffer(0)]],
+    \\    device const float *TpW [[buffer(1)]],
+    \\    device const float *Sh [[buffer(2)]],
+    \\    device const uint *Senders [[buffer(3)]],
+    \\    device const uint *RecvPtr [[buffer(4)]],
+    \\    device const uint *RecvIdx [[buffer(5)]],
+    \\    device float *Msg [[buffer(6)]],
+    \\    constant MaceMsgParams &p [[buffer(7)]],
+    \\    uint3 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint c = gid.x;
+    \\    uint mf = gid.y;
+    \\    uint t = gid.z;
+    \\    if (c >= p.channels || mf >= 16 || t >= p.n_nodes) return;
+    \\    uint l_deg = (mf < 1) ? 0 : ((mf < 4) ? 1 : ((mf < 9) ? 2 : 3));
+    \\    float acc = 0.0f;
+    \\    uint r0 = RecvPtr[t];
+    \\    uint r1 = RecvPtr[t + 1];
+    \\    for (uint q = r0; q < r1; ++q) {
+    \\        uint e = RecvIdx[q];
+    \\        uint s = Senders[e];
+    \\        acc = fma(Hup[s * p.channels + c] * TpW[(e * 4 + l_deg) * p.channels + c], Sh[e * 16 + mf], acc);
+    \\    }
+    \\    Msg[(t * 16 + mf) * p.channels + c] = acc;
+    \\}
+    \\
+    \\// Block-diagonal linear/avg_num_neighbors + optional layer-0 species skip_tp
+    \\kernel void mace_linear_skip_fwd(
+    \\    device const float *Msg [[buffer(0)]],
+    \\    device const float *Lin [[buffer(1)]],
+    \\    device const float *Skip [[buffer(2)]],
+    \\    device const uint *TypeIdx [[buffer(3)]],
+    \\    device float *Aout [[buffer(4)]],
+    \\    constant MaceLinSkipParams &p [[buffer(5)]],
+    \\    uint3 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint co = gid.x;
+    \\    uint mf = gid.y;
+    \\    uint i = gid.z;
+    \\    uint C = p.channels;
+    \\    if (co >= C || mf >= 16 || i >= p.n_nodes) return;
+    \\    uint l_deg = (mf < 1) ? 0 : ((mf < 4) ? 1 : ((mf < 9) ? 2 : 3));
+    \\    device const float *src = Msg + (i * 16 + mf) * C;
+    \\    if (p.has_skip == 0) {
+    \\        device const float *wr = Lin + (l_deg * C + co) * C;
+    \\        float s = 0.0f;
+    \\        for (uint ci = 0; ci < C; ++ci) s = fma(wr[ci], src[ci], s);
+    \\        Aout[(i * 16 + mf) * C + co] = s * p.inv_avg;
+    \\    } else {
+    \\        uint z = TypeIdx[i];
+    \\        device const float *lw = Lin + l_deg * C * C;
+    \\        device const float *sw = Skip + ((l_deg * p.n_elem + z) * C + co) * C;
+    \\        float acc = 0.0f;
+    \\        for (uint k = 0; k < C; ++k) {
+    \\            float mid = 0.0f;
+    \\            device const float *lr = lw + k * C;
+    \\            for (uint ci = 0; ci < C; ++ci) mid = fma(lr[ci], src[ci], mid);
+    \\            acc = fma(sw[k], mid * p.inv_avg, acc);
+    \\        }
+    \\        Aout[(i * 16 + mf) * C + co] = acc;
+    \\    }
+    \\}
+    \\
+    \\// Sparse COO symmetric contraction (correlation=3, max_L=0)
+    \\// Each entry packs (m1, m2, m3, k) into uint4.
+    \\kernel void mace_sym_contract_fwd(
+    \\    device const float *Abasis [[buffer(0)]],
+    \\    device const uint *TypeIdx [[buffer(1)]],
+    \\    device const float *W1 [[buffer(2)]],
+    \\    device const float *W2 [[buffer(3)]],
+    \\    device const float *W3 [[buffer(4)]],
+    \\    device const uint4 *U1Idx [[buffer(5)]],
+    \\    device const float *U1Val [[buffer(6)]],
+    \\    device const uint4 *U2Idx [[buffer(7)]],
+    \\    device const float *U2Val [[buffer(8)]],
+    \\    device const uint4 *U3Idx [[buffer(9)]],
+    \\    device const float *U3Val [[buffer(10)]],
+    \\    device float *Out [[buffer(11)]],
+    \\    constant MaceSymParams &p [[buffer(12)]],
+    \\    uint2 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint c = gid.x;
+    \\    uint i = gid.y;
+    \\    uint C = p.channels;
+    \\    if (c >= C || i >= p.n_nodes) return;
+    \\    uint z = TypeIdx[i];
+    \\    device const float *ab = Abasis + i * 16 * C + c;
+    \\    device const float *w1z = W1 + z * 1 * C + c;
+    \\    device const float *w2z = W2 + z * 4 * C + c;
+    \\    device const float *w3z = W3 + z * 23 * C + c;
+    \\    float acc = 0.0f;
+    \\    for (uint u = 0; u < p.n_u1; ++u) {
+    \\        uint4 idx = U1Idx[u];
+    \\        acc = fma(U1Val[u] * w1z[idx.y * C], ab[idx.x * C], acc);
+    \\    }
+    \\    for (uint u = 0; u < p.n_u2; ++u) {
+    \\        uint4 idx = U2Idx[u];
+    \\        acc = fma(U2Val[u] * w2z[idx.z * C] * ab[idx.x * C], ab[idx.y * C], acc);
+    \\    }
+    \\    for (uint u = 0; u < p.n_u3; ++u) {
+    \\        uint4 idx = U3Idx[u];
+    \\        float m12 = ab[idx.x * C] * ab[idx.y * C];
+    \\        acc = fma(U3Val[u] * w3z[idx.w * C] * m12, ab[idx.z * C], acc);
+    \\    }
+    \\    Out[i * C + c] = acc;
+    \\}
+    \\
+    \\kernel void mace_sym_contract_bwd(
+    \\    device const float *Abasis [[buffer(0)]],
+    \\    device const float *gProd [[buffer(1)]],
+    \\    device const uint *TypeIdx [[buffer(2)]],
+    \\    device const float *W1 [[buffer(3)]],
+    \\    device const float *W2 [[buffer(4)]],
+    \\    device const float *W3 [[buffer(5)]],
+    \\    device const uint4 *U1Idx [[buffer(6)]],
+    \\    device const float *U1Val [[buffer(7)]],
+    \\    device const uint4 *U2Idx [[buffer(8)]],
+    \\    device const float *U2Val [[buffer(9)]],
+    \\    device const uint4 *U3Idx [[buffer(10)]],
+    \\    device const float *U3Val [[buffer(11)]],
+    \\    device float *gAbasis [[buffer(12)]],
+    \\    constant MaceSymParams &p [[buffer(13)]],
+    \\    uint2 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint c = gid.x;
+    \\    uint i = gid.y;
+    \\    uint C = p.channels;
+    \\    if (c >= C || i >= p.n_nodes) return;
+    \\    uint z = TypeIdx[i];
+    \\    device const float *ab = Abasis + i * 16 * C + c;
+    \\    device const float *w1z = W1 + z * 1 * C + c;
+    \\    device const float *w2z = W2 + z * 4 * C + c;
+    \\    device const float *w3z = W3 + z * 23 * C + c;
+    \\    float gp = gProd[i * C + c];
+    \\    float local_g[16];
+    \\    for (uint m = 0; m < 16; ++m) local_g[m] = 0.0f;
+    \\    for (uint u = 0; u < p.n_u1; ++u) {
+    \\        uint4 idx = U1Idx[u];
+    \\        local_g[idx.x] = fma(U1Val[u] * w1z[idx.y * C], gp, local_g[idx.x]);
+    \\    }
+    \\    for (uint u = 0; u < p.n_u2; ++u) {
+    \\        uint4 idx = U2Idx[u];
+    \\        float gw = U2Val[u] * w2z[idx.z * C] * gp;
+    \\        local_g[idx.x] = fma(gw, ab[idx.y * C], local_g[idx.x]);
+    \\        local_g[idx.y] = fma(gw, ab[idx.x * C], local_g[idx.y]);
+    \\    }
+    \\    for (uint u = 0; u < p.n_u3; ++u) {
+    \\        uint4 idx = U3Idx[u];
+    \\        float gw = U3Val[u] * w3z[idx.w * C] * gp;
+    \\        float a1 = ab[idx.x * C];
+    \\        float a2 = ab[idx.y * C];
+    \\        float a3 = ab[idx.z * C];
+    \\        local_g[idx.x] = fma(gw, a2 * a3, local_g[idx.x]);
+    \\        local_g[idx.y] = fma(gw, a1 * a3, local_g[idx.y]);
+    \\        local_g[idx.z] = fma(gw, a1 * a2, local_g[idx.z]);
+    \\    }
+    \\    device float *dst = gAbasis + i * 16 * C + c;
+    \\    for (uint m = 0; m < 16; ++m) dst[m * C] = local_g[m];
+    \\}
+    \\
+    \\kernel void mace_linear_skip_bwd(
+    \\    device const float *gA [[buffer(0)]],
+    \\    device const float *Lin [[buffer(1)]],
+    \\    device const float *Skip [[buffer(2)]],
+    \\    device const uint *TypeIdx [[buffer(3)]],
+    \\    device float *gMsg [[buffer(4)]],
+    \\    constant MaceLinSkipParams &p [[buffer(5)]],
+    \\    uint3 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint ci = gid.x;
+    \\    uint mf = gid.y;
+    \\    uint i = gid.z;
+    \\    uint C = p.channels;
+    \\    if (ci >= C || mf >= 16 || i >= p.n_nodes) return;
+    \\    uint l_deg = (mf < 1) ? 0 : ((mf < 4) ? 1 : ((mf < 9) ? 2 : 3));
+    \\    device const float *src = gA + (i * 16 + mf) * C;
+    \\    if (p.has_skip == 0) {
+    \\        device const float *lw = Lin + l_deg * C * C;
+    \\        float s = 0.0f;
+    \\        for (uint co = 0; co < C; ++co) s = fma(lw[co * C + ci], src[co], s);
+    \\        gMsg[(i * 16 + mf) * C + ci] = s * p.inv_avg;
+    \\    } else {
+    \\        uint z = TypeIdx[i];
+    \\        device const float *lw = Lin + l_deg * C * C;
+    \\        device const float *sw = Skip + (l_deg * p.n_elem + z) * C * C;
+    \\        float acc = 0.0f;
+    \\        for (uint k = 0; k < C; ++k) {
+    \\            float gm = 0.0f;
+    \\            for (uint co = 0; co < C; ++co) gm = fma(sw[co * C + k], src[co], gm);
+    \\            acc = fma(lw[k * C + ci], gm * p.inv_avg, acc);
+    \\        }
+    \\        gMsg[(i * 16 + mf) * C + ci] = acc;
+    \\    }
+    \\}
+    \\
+    \\kernel void mace_msg_bwd_edge(
+    \\    device const float *gMsg [[buffer(0)]],
+    \\    device const float *Hup [[buffer(1)]],
+    \\    device const float *TpW [[buffer(2)]],
+    \\    device const float *Sh [[buffer(3)]],
+    \\    device const uint *Senders [[buffer(4)]],
+    \\    device const uint *Receivers [[buffer(5)]],
+    \\    device float *gTpW [[buffer(6)]],
+    \\    device float *gSh [[buffer(7)]],
+    \\    constant MaceMsgParams &p [[buffer(8)]],
+    \\    uint e [[threadgroup_position_in_grid]],
+    \\    uint tid [[thread_index_in_threadgroup]],
+    \\    uint tg_size [[threads_per_threadgroup]]
+    \\) {
+    \\    if (e >= p.n_edges) return;
+    \\    uint C = p.channels;
+    \\    uint s = Senders[e];
+    \\    uint t = Receivers[e];
+    \\    device const float *hs = Hup + s * C;
+    \\    device const float *tw = TpW + e * 4 * C;
+    \\    device const float *sh = Sh + e * 16;
+    \\    device float *gtw = gTpW + e * 4 * C;
+    \\    for (uint l_deg = 0; l_deg < 4; ++l_deg) {
+    \\        uint off = (l_deg == 0) ? 0 : ((l_deg == 1) ? 1 : ((l_deg == 2) ? 4 : 9));
+    \\        uint cnt = 2 * l_deg + 1;
+    \\        for (uint c = tid; c < C; c += tg_size) {
+    \\            float gtw_acc = 0.0f;
+    \\            float hc = hs[c];
+    \\            for (uint mi = 0; mi < cnt; ++mi) {
+    \\                uint mf = off + mi;
+    \\                gtw_acc = fma(gMsg[(t * 16 + mf) * C + c] * sh[mf], hc, gtw_acc);
+    \\            }
+    \\            gtw[l_deg * C + c] = gtw_acc;
+    \\        }
+    \\    }
+    \\    // Accumulate gSh[e, mf] across channels
+    \\    for (uint mf = 0; mf < 16; ++mf) {
+    \\        uint l_deg = (mf < 1) ? 0 : ((mf < 4) ? 1 : ((mf < 9) ? 2 : 3));
+    \\        float acc = 0.0f;
+    \\        for (uint c = tid; c < C; c += tg_size) {
+    \\            acc = fma(gMsg[(t * 16 + mf) * C + c], hs[c] * tw[l_deg * C + c], acc);
+    \\        }
+    \\        acc = simd_sum(acc);
+    \\        threadgroup float scratch[8];
+    \\        if ((tid & 31) == 0) scratch[tid >> 5] = acc;
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        if (tid == 0) {
+    \\            uint nw = tg_size >> 5;
+    \\            float total = 0.0f;
+    \\            for (uint w = 0; w < nw; ++w) total += scratch[w];
+    \\            gSh[e * 16 + mf] += total;
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\}
+    \\
+    \\kernel void mace_msg_bwd_node(
+    \\    device const float *gMsg [[buffer(0)]],
+    \\    device const float *TpW [[buffer(1)]],
+    \\    device const float *Sh [[buffer(2)]],
+    \\    device const uint *Receivers [[buffer(3)]],
+    \\    device const uint *SendPtr [[buffer(4)]],
+    \\    device const uint *SendIdx [[buffer(5)]],
+    \\    device float *gHup [[buffer(6)]],
+    \\    constant MaceMsgParams &p [[buffer(7)]],
+    \\    uint2 gid [[thread_position_in_grid]]
+    \\) {
+    \\    uint c = gid.x;
+    \\    uint s = gid.y;
+    \\    uint C = p.channels;
+    \\    if (c >= C || s >= p.n_nodes) return;
+    \\    float acc = 0.0f;
+    \\    uint s0 = SendPtr[s];
+    \\    uint s1 = SendPtr[s + 1];
+    \\    for (uint q = s0; q < s1; ++q) {
+    \\        uint e = SendIdx[q];
+    \\        uint t = Receivers[e];
+    \\        for (uint l_deg = 0; l_deg < 4; ++l_deg) {
+    \\            uint off = (l_deg == 0) ? 0 : ((l_deg == 1) ? 1 : ((l_deg == 2) ? 4 : 9));
+    \\            uint cnt = 2 * l_deg + 1;
+    \\            float tw = TpW[(e * 4 + l_deg) * C + c];
+    \\            for (uint mi = 0; mi < cnt; ++mi) {
+    \\                uint mf = off + mi;
+    \\                acc = fma(gMsg[(t * 16 + mf) * C + c] * Sh[e * 16 + mf], tw, acc);
+    \\            }
+    \\        }
+    \\    }
+    \\    gHup[s * C + c] = acc;
+    \\}
 ;
 
 pub const Engine = struct {
@@ -724,6 +1101,15 @@ pub const Engine = struct {
     p_bwd_e_upd: Pipeline,
     p_bwd_node_accum: Pipeline,
     p_bwd_edge_accum: Pipeline,
+    p_silu_scaled_fwd: Pipeline,
+    p_silu_scaled_bwd: Pipeline,
+    p_mace_msg_fwd: Pipeline,
+    p_mace_lin_skip_fwd: Pipeline,
+    p_mace_sym_fwd: Pipeline,
+    p_mace_sym_bwd: Pipeline,
+    p_mace_lin_skip_bwd: Pipeline,
+    p_mace_msg_bwd_edge: Pipeline,
+    p_mace_msg_bwd_node: Pipeline,
     zero_bias: Buffer,
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
@@ -793,6 +1179,24 @@ pub const Engine = struct {
         errdefer p_bwd_node_accum.deinit();
         const p_bwd_edge_accum = makePipe(dev, lib, "orb_bwd_edge_accum") orelse return null;
         errdefer p_bwd_edge_accum.deinit();
+        const p_silu_scaled_fwd = makePipe(dev, lib, "silu_scaled_fwd") orelse return null;
+        errdefer p_silu_scaled_fwd.deinit();
+        const p_silu_scaled_bwd = makePipe(dev, lib, "silu_scaled_bwd") orelse return null;
+        errdefer p_silu_scaled_bwd.deinit();
+        const p_mace_msg_fwd = makePipe(dev, lib, "mace_msg_fwd") orelse return null;
+        errdefer p_mace_msg_fwd.deinit();
+        const p_mace_lin_skip_fwd = makePipe(dev, lib, "mace_linear_skip_fwd") orelse return null;
+        errdefer p_mace_lin_skip_fwd.deinit();
+        const p_mace_sym_fwd = makePipe(dev, lib, "mace_sym_contract_fwd") orelse return null;
+        errdefer p_mace_sym_fwd.deinit();
+        const p_mace_sym_bwd = makePipe(dev, lib, "mace_sym_contract_bwd") orelse return null;
+        errdefer p_mace_sym_bwd.deinit();
+        const p_mace_lin_skip_bwd = makePipe(dev, lib, "mace_linear_skip_bwd") orelse return null;
+        errdefer p_mace_lin_skip_bwd.deinit();
+        const p_mace_msg_bwd_edge = makePipe(dev, lib, "mace_msg_bwd_edge") orelse return null;
+        errdefer p_mace_msg_bwd_edge.deinit();
+        const p_mace_msg_bwd_node = makePipe(dev, lib, "mace_msg_bwd_node") orelse return null;
+        errdefer p_mace_msg_bwd_node.deinit();
 
         const zb = makeBuf(dev, 4 * 16) orelse return null;
         @memset(zb.ptr[0..zb.len], 0);
@@ -818,6 +1222,15 @@ pub const Engine = struct {
             .p_bwd_e_upd = p_bwd_e_upd,
             .p_bwd_node_accum = p_bwd_node_accum,
             .p_bwd_edge_accum = p_bwd_edge_accum,
+            .p_silu_scaled_fwd = p_silu_scaled_fwd,
+            .p_silu_scaled_bwd = p_silu_scaled_bwd,
+            .p_mace_msg_fwd = p_mace_msg_fwd,
+            .p_mace_lin_skip_fwd = p_mace_lin_skip_fwd,
+            .p_mace_sym_fwd = p_mace_sym_fwd,
+            .p_mace_sym_bwd = p_mace_sym_bwd,
+            .p_mace_lin_skip_bwd = p_mace_lin_skip_bwd,
+            .p_mace_msg_bwd_edge = p_mace_msg_bwd_edge,
+            .p_mace_msg_bwd_node = p_mace_msg_bwd_node,
             .zero_bias = zb,
         };
         const dname = nsText(send(fn (Id, Sel) callconv(.c) ?Id)(dev, sel("name")));
@@ -833,6 +1246,15 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         if (comptime !enabled) return;
         self.zero_bias.deinit();
+        self.p_mace_msg_bwd_node.deinit();
+        self.p_mace_msg_bwd_edge.deinit();
+        self.p_mace_lin_skip_bwd.deinit();
+        self.p_mace_sym_bwd.deinit();
+        self.p_mace_sym_fwd.deinit();
+        self.p_mace_lin_skip_fwd.deinit();
+        self.p_mace_msg_fwd.deinit();
+        self.p_silu_scaled_bwd.deinit();
+        self.p_silu_scaled_fwd.deinit();
         self.p_bwd_edge_accum.deinit();
         self.p_bwd_node_accum.deinit();
         self.p_bwd_e_upd.deinit();
@@ -1234,6 +1656,146 @@ pub const Engine = struct {
         enc.setBuffer(d_env, 0, 10);
         enc.setBytes(std.mem.asBytes(&params), 11);
         enc.dispatchThreads(.{ .width = dim, .height = n_edges }, .{ .width = 32, .height = 8 });
+    }
+
+    pub fn bufferFromRaw(self: *const Engine, bytes: []const u8) !Buffer {
+        const b = try self.allocBuffer(bytes.len);
+        if (bytes.len > 0) @memcpy(b.ptr[0..bytes.len], bytes);
+        return b;
+    }
+
+    pub fn encodeSiluScaledFwd(self: *const Engine, enc: Encoder, x: Buffer, y: Buffer, count: usize, scale: f32) void {
+        if (count == 0) return;
+        const p: ScaleParams = .{ .count = @intCast(count), .scale = scale };
+        enc.setPipeline(self.p_silu_scaled_fwd);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(y, 0, 1);
+        enc.setBytes(std.mem.asBytes(&p), 2);
+        enc.dispatchThreads(.{ .width = count }, .{ .width = 256 });
+    }
+
+    pub fn encodeSiluScaledBwd(self: *const Engine, enc: Encoder, x: Buffer, dy: Buffer, dx: Buffer, count: usize, scale: f32) void {
+        if (count == 0) return;
+        const p: ScaleParams = .{ .count = @intCast(count), .scale = scale };
+        enc.setPipeline(self.p_silu_scaled_bwd);
+        enc.setBuffer(x, 0, 0);
+        enc.setBuffer(dy, 0, 1);
+        enc.setBuffer(dx, 0, 2);
+        enc.setBytes(std.mem.asBytes(&p), 3);
+        enc.dispatchThreads(.{ .width = count }, .{ .width = 256 });
+    }
+
+    pub fn encodeMaceMsgFwd(self: *const Engine, enc: Encoder, h_up: Buffer, tp_w: Buffer, sh: Buffer, senders: Buffer, recv_ptr: Buffer, recv_idx: Buffer, msg: Buffer, n_nodes: usize, n_edges: usize, channels: usize) void {
+        if (n_nodes == 0) return;
+        const p: MaceMsgParams = .{ .n_nodes = @intCast(n_nodes), .n_edges = @intCast(n_edges), .channels = @intCast(channels) };
+        enc.setPipeline(self.p_mace_msg_fwd);
+        enc.setBuffer(h_up, 0, 0);
+        enc.setBuffer(tp_w, 0, 1);
+        enc.setBuffer(sh, 0, 2);
+        enc.setBuffer(senders, 0, 3);
+        enc.setBuffer(recv_ptr, 0, 4);
+        enc.setBuffer(recv_idx, 0, 5);
+        enc.setBuffer(msg, 0, 6);
+        enc.setBytes(std.mem.asBytes(&p), 7);
+        enc.dispatchThreads(.{ .width = channels, .height = 16, .depth = n_nodes }, .{ .width = 32, .height = 4, .depth = 2 });
+    }
+
+    pub fn encodeMaceLinSkipFwd(self: *const Engine, enc: Encoder, msg: Buffer, lin: Buffer, skip: Buffer, type_idx: Buffer, a_out: Buffer, n_nodes: usize, n_elem: usize, channels: usize, has_skip: bool, inv_avg: f32) void {
+        if (n_nodes == 0) return;
+        const p: MaceLinSkipParams = .{ .n_nodes = @intCast(n_nodes), .n_elem = @intCast(n_elem), .channels = @intCast(channels), .has_skip = if (has_skip) 1 else 0, .inv_avg = inv_avg };
+        enc.setPipeline(self.p_mace_lin_skip_fwd);
+        enc.setBuffer(msg, 0, 0);
+        enc.setBuffer(lin, 0, 1);
+        enc.setBuffer(skip, 0, 2);
+        enc.setBuffer(type_idx, 0, 3);
+        enc.setBuffer(a_out, 0, 4);
+        enc.setBytes(std.mem.asBytes(&p), 5);
+        enc.dispatchThreads(.{ .width = channels, .height = 16, .depth = n_nodes }, .{ .width = 32, .height = 4, .depth = 2 });
+    }
+
+    pub fn encodeMaceSymFwd(self: *const Engine, enc: Encoder, a_basis: Buffer, type_idx: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, u1i: Buffer, u1v: Buffer, u2i: Buffer, u2v: Buffer, u3i: Buffer, u3v: Buffer, out: Buffer, n_nodes: usize, channels: usize, n_u1: usize, n_u2: usize, n_u3: usize) void {
+        if (n_nodes == 0) return;
+        const p: MaceSymParams = .{ .n_nodes = @intCast(n_nodes), .channels = @intCast(channels), .n_u1 = @intCast(n_u1), .n_u2 = @intCast(n_u2), .n_u3 = @intCast(n_u3) };
+        enc.setPipeline(self.p_mace_sym_fwd);
+        enc.setBuffer(a_basis, 0, 0);
+        enc.setBuffer(type_idx, 0, 1);
+        enc.setBuffer(w1, 0, 2);
+        enc.setBuffer(w2, 0, 3);
+        enc.setBuffer(w3, 0, 4);
+        enc.setBuffer(u1i, 0, 5);
+        enc.setBuffer(u1v, 0, 6);
+        enc.setBuffer(u2i, 0, 7);
+        enc.setBuffer(u2v, 0, 8);
+        enc.setBuffer(u3i, 0, 9);
+        enc.setBuffer(u3v, 0, 10);
+        enc.setBuffer(out, 0, 11);
+        enc.setBytes(std.mem.asBytes(&p), 12);
+        enc.dispatchThreads(.{ .width = channels, .height = n_nodes }, .{ .width = 32, .height = 8 });
+    }
+
+    pub fn encodeMaceSymBwd(self: *const Engine, enc: Encoder, a_basis: Buffer, g_prod: Buffer, type_idx: Buffer, w1: Buffer, w2: Buffer, w3: Buffer, u1i: Buffer, u1v: Buffer, u2i: Buffer, u2v: Buffer, u3i: Buffer, u3v: Buffer, g_abasis: Buffer, n_nodes: usize, channels: usize, n_u1: usize, n_u2: usize, n_u3: usize) void {
+        if (n_nodes == 0) return;
+        const p: MaceSymParams = .{ .n_nodes = @intCast(n_nodes), .channels = @intCast(channels), .n_u1 = @intCast(n_u1), .n_u2 = @intCast(n_u2), .n_u3 = @intCast(n_u3) };
+        enc.setPipeline(self.p_mace_sym_bwd);
+        enc.setBuffer(a_basis, 0, 0);
+        enc.setBuffer(g_prod, 0, 1);
+        enc.setBuffer(type_idx, 0, 2);
+        enc.setBuffer(w1, 0, 3);
+        enc.setBuffer(w2, 0, 4);
+        enc.setBuffer(w3, 0, 5);
+        enc.setBuffer(u1i, 0, 6);
+        enc.setBuffer(u1v, 0, 7);
+        enc.setBuffer(u2i, 0, 8);
+        enc.setBuffer(u2v, 0, 9);
+        enc.setBuffer(u3i, 0, 10);
+        enc.setBuffer(u3v, 0, 11);
+        enc.setBuffer(g_abasis, 0, 12);
+        enc.setBytes(std.mem.asBytes(&p), 13);
+        enc.dispatchThreads(.{ .width = channels, .height = n_nodes }, .{ .width = 32, .height = 8 });
+    }
+
+    pub fn encodeMaceLinSkipBwd(self: *const Engine, enc: Encoder, g_a: Buffer, lin: Buffer, skip: Buffer, type_idx: Buffer, g_msg: Buffer, n_nodes: usize, n_elem: usize, channels: usize, has_skip: bool, inv_avg: f32) void {
+        if (n_nodes == 0) return;
+        const p: MaceLinSkipParams = .{ .n_nodes = @intCast(n_nodes), .n_elem = @intCast(n_elem), .channels = @intCast(channels), .has_skip = if (has_skip) 1 else 0, .inv_avg = inv_avg };
+        enc.setPipeline(self.p_mace_lin_skip_bwd);
+        enc.setBuffer(g_a, 0, 0);
+        enc.setBuffer(lin, 0, 1);
+        enc.setBuffer(skip, 0, 2);
+        enc.setBuffer(type_idx, 0, 3);
+        enc.setBuffer(g_msg, 0, 4);
+        enc.setBytes(std.mem.asBytes(&p), 5);
+        enc.dispatchThreads(.{ .width = channels, .height = 16, .depth = n_nodes }, .{ .width = 32, .height = 4, .depth = 2 });
+    }
+
+    pub fn encodeMaceMsgBwdEdge(self: *const Engine, enc: Encoder, g_msg: Buffer, h_up: Buffer, tp_w: Buffer, sh: Buffer, senders: Buffer, receivers: Buffer, g_tp_w: Buffer, g_sh: Buffer, n_nodes: usize, n_edges: usize, channels: usize) void {
+        if (n_edges == 0) return;
+        const p: MaceMsgParams = .{ .n_nodes = @intCast(n_nodes), .n_edges = @intCast(n_edges), .channels = @intCast(channels) };
+        enc.setPipeline(self.p_mace_msg_bwd_edge);
+        enc.setBuffer(g_msg, 0, 0);
+        enc.setBuffer(h_up, 0, 1);
+        enc.setBuffer(tp_w, 0, 2);
+        enc.setBuffer(sh, 0, 3);
+        enc.setBuffer(senders, 0, 4);
+        enc.setBuffer(receivers, 0, 5);
+        enc.setBuffer(g_tp_w, 0, 6);
+        enc.setBuffer(g_sh, 0, 7);
+        enc.setBytes(std.mem.asBytes(&p), 8);
+        enc.dispatchGroups(.{ .width = n_edges }, .{ .width = 96 });
+    }
+
+    pub fn encodeMaceMsgBwdNode(self: *const Engine, enc: Encoder, g_msg: Buffer, tp_w: Buffer, sh: Buffer, receivers: Buffer, send_ptr: Buffer, send_idx: Buffer, g_h_up: Buffer, n_nodes: usize, n_edges: usize, channels: usize) void {
+        if (n_nodes == 0) return;
+        const p: MaceMsgParams = .{ .n_nodes = @intCast(n_nodes), .n_edges = @intCast(n_edges), .channels = @intCast(channels) };
+        enc.setPipeline(self.p_mace_msg_bwd_node);
+        enc.setBuffer(g_msg, 0, 0);
+        enc.setBuffer(tp_w, 0, 1);
+        enc.setBuffer(sh, 0, 2);
+        enc.setBuffer(receivers, 0, 3);
+        enc.setBuffer(send_ptr, 0, 4);
+        enc.setBuffer(send_idx, 0, 5);
+        enc.setBuffer(g_h_up, 0, 6);
+        enc.setBytes(std.mem.asBytes(&p), 7);
+        enc.dispatchThreads(.{ .width = channels, .height = n_nodes }, .{ .width = 32, .height = 8 });
     }
 
     /// Synchronous helper: run one MLP forward on GPU using unified-memory slices.

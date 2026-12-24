@@ -61,19 +61,32 @@ fn pathAccessible(io: std.Io, path: []const u8) bool {
     return true;
 }
 
-/// Read an SDF/MOL file and add explicit hydrogens with 3D coordinates via `zchem.hydrogens.addHsWithCoords`.
+/// Read an SDF/MOL file, optionally ionize acidic/basic sites at `ph_opt` via
+/// `zchem.protonation.Model.findSites` (preserving 3D coordinates), and add
+/// explicit hydrogens via `zchem.hydrogens.addHsWithCoords`.
 pub fn loadProtonatedSdf(allocator: Allocator, io: std.Io, path: []const u8, comp_id: []const u8, chain_id: []const u8) !sio.Structure {
+    return loadProtonatedSdfAtPh(allocator, io, path, comp_id, chain_id, null);
+}
+
+pub fn loadProtonatedSdfAtPh(allocator: Allocator, io: std.Io, path: []const u8, comp_id: []const u8, chain_id: []const u8, ph_opt: ?f32) !sio.Structure {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
     defer allocator.free(raw);
-    return parseSdfWithHs(allocator, raw, comp_id, chain_id);
+    return parseSdfWithHsAtPh(allocator, raw, comp_id, chain_id, ph_opt);
 }
 
 pub fn parseSdfWithHs(allocator: Allocator, text: []const u8, comp_id: []const u8, chain_id: []const u8) !sio.Structure {
+    return parseSdfWithHsAtPh(allocator, text, comp_id, chain_id, null);
+}
+
+pub fn parseSdfWithHsAtPh(allocator: Allocator, text: []const u8, comp_id: []const u8, chain_id: []const u8, ph_opt: ?f32) !sio.Structure {
     var mol = zchem.parseMolfile(allocator, text, .{ .sanitize = true, .remove_hs = false }) catch
         try zchem.parseMolfile(allocator, text, .{ .sanitize = false, .remove_hs = false });
     defer mol.deinit();
 
     if (mol.coords == null) return error.NoCoordinates;
+    if (ph_opt) |ph| {
+        ionizeMolAtPh(allocator, &mol, @floatCast(ph)) catch {};
+    }
     try zchem.hydrogens.addHsWithCoords(&mol);
 
     const coords = mol.coords orelse return error.NoCoordinates;
@@ -88,6 +101,51 @@ pub fn parseSdfWithHs(allocator: Allocator, text: []const u8, comp_id: []const u
         });
     }
     return .{ .allocator = allocator, .atoms = atoms };
+}
+
+/// Apply pH-dependent ligand ionization directly to a 3D `zchem.Mol` using
+/// Dimorphite-DL pKa rules from `zchem.protonation.Model.findSites`, preserving
+/// all heavy-atom 3D coordinates before explicit H placement.
+fn ionizeMolAtPh(allocator: Allocator, mol: *zchem.Mol, ph: f64) !void {
+    var pmodel = try zchem.protonation.Model.init(allocator);
+    defer pmodel.deinit();
+    const sites = try pmodel.findSites(allocator, mol, .{
+        .min_ph = ph,
+        .max_ph = ph,
+        .precision = 0.0,
+    });
+    defer allocator.free(sites);
+
+    var visited = try allocator.alloc(bool, mol.numAtoms());
+    defer allocator.free(visited);
+    @memset(visited, false);
+
+    for (sites) |site| {
+        const ai: usize = site.atom;
+        if (ai >= mol.atoms.items.len or visited[ai]) continue;
+        visited[ai] = true;
+        const a = &mol.atoms.items[ai];
+        const pat = pmodel.patterns[site.pattern];
+
+        if (a.atomic_num == 7 and !pat.neutral_acid) {
+            // Basic nitrogen (amine, amidine, guanidine, etc.): protonated -> +1 (+1 H)
+            if (site.state == .protonated and a.formal_charge == 0) {
+                a.formal_charge = 1;
+                a.implicit_hs +|= 1;
+            }
+        } else if (a.atomic_num == 8 or a.atomic_num == 16 or pat.neutral_acid) {
+            // Acidic O/S/N-H (carboxylic acid, sulfonate, phosphate, phenol, sulfonamide): deprotonated -> -1 (-1 H)
+            if (site.state == .deprotonated and a.formal_charge == 0 and a.totalHs() > 0) {
+                if (a.implicit_hs > 0) {
+                    a.implicit_hs -= 1;
+                    a.formal_charge = -1;
+                } else if (a.explicit_hs > 0) {
+                    a.explicit_hs -= 1;
+                    a.formal_charge = -1;
+                }
+            }
+        }
+    }
 }
 
 fn countHydrogens(s: *const sio.Structure) usize {

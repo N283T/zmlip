@@ -10,6 +10,7 @@ pub const aimnet2 = @import("aimnet2.zig");
 pub const mace = @import("mace.zig");
 pub const model = @import("model.zig");
 pub const lbfgs = @import("lbfgs.zig");
+pub const md = @import("md.zig");
 pub const structure_io = @import("structure_io.zig");
 pub const protonate = @import("protonate.zig");
 

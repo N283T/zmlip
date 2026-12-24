@@ -443,6 +443,8 @@ pub const PocketSplit = struct {
     ligand: Structure,
     /// Indices into `complex.atoms` marking ligand atoms (`true`).
     is_ligand: []bool,
+    /// Number of neutral `HCAP` hydrogens placed on severed N/C peptide bonds.
+    n_caps_added: usize = 0,
 
     pub fn deinit(self: *PocketSplit) void {
         self.allocator.free(self.is_ligand);
@@ -477,6 +479,31 @@ pub fn extractPocket(
     ligand_sel: []const u8,
     pocket_radius: f32,
 ) !PocketSplit {
+    return extractPocketOpts(allocator, full, ligand_sel, pocket_radius, false);
+}
+
+fn isKeptRes(keep_res: []const ResKey, a: *const Atom) bool {
+    for (keep_res) |kr| {
+        if (kr.resseq == a.resseq and kr.ins == a.ins_code and
+            std.mem.eql(u8, kr.chain[0..kr.chain_len], a.chainId()) and
+            std.mem.eql(u8, kr.comp[0..kr.comp_len], a.compId()))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Same as `extractPocket`, with optional neutral H-capping (`HCAP`) on severed
+/// N (`1.01 Å` along `N -> prev.C`) and C (`1.09 Å` along `C -> next.N`) peptide
+/// bonds so sliced binding pockets contain zero dangling backbone radicals.
+pub fn extractPocketOpts(
+    allocator: Allocator,
+    full: *const Structure,
+    ligand_sel: []const u8,
+    pocket_radius: f32,
+    cap_termini: bool,
+) !PocketSplit {
     var lig_atoms: std.ArrayList(Atom) = .empty;
     errdefer lig_atoms.deinit(allocator);
     var rec_indices: std.ArrayList(usize) = .empty;
@@ -510,17 +537,7 @@ pub fn extractPocket(
             }
         }
         if (!close) continue;
-        var seen = false;
-        for (keep_res.items) |kr| {
-            if (kr.resseq == ra.resseq and kr.ins == ra.ins_code and
-                std.mem.eql(u8, kr.chain[0..kr.chain_len], ra.chainId()) and
-                std.mem.eql(u8, kr.comp[0..kr.comp_len], ra.compId()))
-            {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
+        if (!isKeptRes(keep_res.items, ra)) {
             try keep_res.append(allocator, .{
                 .chain = ra.chain_id,
                 .chain_len = ra.chain_id_len,
@@ -536,17 +553,49 @@ pub fn extractPocket(
     errdefer pocket_atoms.deinit(allocator);
     for (rec_indices.items) |ri| {
         const ra = &full.atoms[ri];
-        for (keep_res.items) |kr| {
-            if (kr.resseq == ra.resseq and kr.ins == ra.ins_code and
-                std.mem.eql(u8, kr.chain[0..kr.chain_len], ra.chainId()) and
-                std.mem.eql(u8, kr.comp[0..kr.comp_len], ra.compId()))
-            {
-                try pocket_atoms.append(allocator, ra.*);
-                break;
+        if (isKeptRes(keep_res.items, ra)) {
+            try pocket_atoms.append(allocator, ra.*);
+        }
+    }
+
+    // Place neutral H caps on severed peptide bonds (N <-> prev.C, C <-> next.N)
+    var n_caps: usize = 0;
+    if (cap_termini) {
+        const base_len = pocket_atoms.items.len;
+        for (0..base_len) |pi| {
+            const pa = pocket_atoms.items[pi];
+            if (pa.is_het) continue;
+            const an = pa.atomName();
+            const is_n = std.mem.eql(u8, an, "N");
+            const is_c = std.mem.eql(u8, an, "C");
+            if (!is_n and !is_c) continue;
+            const target_name = if (is_n) "C" else "N";
+            const cap_len: f32 = if (is_n) 1.01 else 1.09;
+            for (rec_indices.items) |ri| {
+                const oa = &full.atoms[ri];
+                if (oa.is_het) continue;
+                if (!std.mem.eql(u8, oa.chainId(), pa.chainId())) continue;
+                if (!std.mem.eql(u8, oa.atomName(), target_name)) continue;
+                if (sameResidue(&pa, oa)) continue;
+                if (isKeptRes(keep_res.items, oa)) continue;
+                const dx = oa.pos[0] - pa.pos[0];
+                const dy = oa.pos[1] - pa.pos[1];
+                const dz = oa.pos[2] - pa.pos[2];
+                const d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > 0.8 * 0.8 and d2 < 2.0 * 2.0) {
+                    const inv_d = 1.0 / @sqrt(d2);
+                    const cap_pos: [3]f32 = .{
+                        pa.pos[0] + dx * inv_d * cap_len,
+                        pa.pos[1] + dy * inv_d * cap_len,
+                        pa.pos[2] + dz * inv_d * cap_len,
+                    };
+                    try pocket_atoms.append(allocator, makeAtom(false, 1, 0, "HCAP", pa.compId(), pa.chainId(), pa.resseq, pa.ins_code, cap_pos));
+                    n_caps += 1;
+                    break;
+                }
             }
         }
     }
-    _ = sameResidue;
 
     const n_pocket = pocket_atoms.items.len;
     const n_lig = lig_atoms.items.len;
@@ -565,6 +614,7 @@ pub fn extractPocket(
         .pocket = .{ .allocator = allocator, .atoms = try pocket_atoms.toOwnedSlice(allocator) },
         .ligand = .{ .allocator = allocator, .atoms = try lig_atoms.toOwnedSlice(allocator) },
         .is_ligand = is_lig,
+        .n_caps_added = n_caps,
     };
 }
 
