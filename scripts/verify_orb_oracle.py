@@ -33,7 +33,7 @@ if not hasattr(torch.jit, "script"):
 sys.path.insert(0, str(Path.home() / ".cache/zmlip/orb-models"))
 from orb_models.forcefield import pretrained  # noqa: E402
 
-ZMLIP_BIN = Path("/Users/n283t/ghq/github.com/N283T/zmlip/zig-out/bin/zmlip")
+ZMLIP_BIN = Path(__file__).resolve().parent.parent / "zig-out" / "bin" / "zmlip"
 CACHE_DIR = Path.home() / ".cache/zmlip"
 PXR_CIF = Path.home() / ".cache/zmlip/1ilh.cif"
 
