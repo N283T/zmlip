@@ -1,5 +1,7 @@
 # zmlip
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595750.svg)](https://doi.org/10.5281/zenodo.25595750)
+
 Pure-Zig 0.17.1 Machine Learning Interatomic Potential (MLIP) engine supporting **three model families / five open-weight biomolecular potentials** — auto-detected from SafeTensors metadata — with persistent GPU-resident **Apple Metal** acceleration across **all 5 models**, multi-threaded **SIMD/Accelerate AMX CPU** execution, analytical reverse-mode VJP forces, **pure-Zig NVE/NVT Molecular Dynamics (`zmlip md`)**, **automated pH-aware protonation & terminal H-capping (`--protonate`)** via `zhyd` + `zchem`, L-BFGS geometry relaxation, and protein–ligand binding energy decomposition (`zmlip bind`) via `zchem.sasa`.
 
 ## Supported Models
