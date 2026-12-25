@@ -18,13 +18,15 @@ const st = @import("safetensors.zig");
 const graph_mod = @import("graph.zig");
 const om = @import("orb_math.zig");
 const cpu = @import("cpu_backend.zig");
-const metal = @import("metal_backend.zig");
+const metal = @import("gpu_backend.zig");
 
 pub const ev_to_kcal_mol: f64 = 23.060548;
 
 pub const Backend = enum {
     auto,
     gpu,
+    cuda,
+    metal,
     cpu,
 };
 
@@ -619,13 +621,7 @@ pub const OrbModel = struct {
         const pool = try cpu.Pool.create(0);
         errdefer pool.destroy();
 
-        const want_gpu = switch (backend) {
-            .cpu => false,
-            .gpu => true,
-            .auto => metal.enabled,
-        };
-        var gpu_opt: ?metal.Engine = if (want_gpu) metal.Engine.open() else null;
-        if (backend == .gpu and gpu_opt == null) return error.MetalUnavailable;
+        var gpu_opt: ?metal.Engine = try metal.Engine.openForBackend(backend);
         errdefer if (gpu_opt) |*g| g.deinit();
         const gpu_ptr: ?*const metal.Engine = if (gpu_opt) |*g| g else null;
 
@@ -764,7 +760,7 @@ pub const OrbModel = struct {
             const by = try g.allocBuffer(y.len * @sizeOf(f32));
             defer by.deinit();
             try g.runLinear(bx, lw.gpu_w.?, lw.gpu_b.?, by, m, lw.out_dim, lw.in_dim, true, apply_silu);
-            @memcpy(y, by.slice(f32)[0..y.len]);
+            try g.downloadF32(by, y);
             return;
         }
         cpu.linear(self.pool, x, lw.weight, lw.bias, y, m, lw.out_dim, lw.in_dim, true, 0.0, apply_silu);
@@ -832,7 +828,7 @@ pub const OrbModel = struct {
             cb.commit();
             try cb.wait();
 
-            @memcpy(out, b_y.slice(f32)[0 .. rows * dim_out]);
+            try g.downloadF32(b_y, out[0 .. rows * dim_out]);
             if (!save_tape) return null;
 
             const inputs = try arena.alloc([]f32, n_l);
@@ -841,16 +837,16 @@ pub const OrbModel = struct {
             for (0..n_l - 1) |i| {
                 const len = rows * nm.mlp.layers[i].out_dim;
                 const a_copy = try arena.alloc(f32, len);
-                @memcpy(a_copy, h_bufs[i].slice(f32)[0..len]);
+                try g.downloadF32(h_bufs[i], a_copy);
                 inputs[i + 1] = a_copy;
                 const p_copy = try arena.alloc(f32, len);
-                @memcpy(p_copy, pre_bufs[i].slice(f32)[0..len]);
+                try g.downloadF32(pre_bufs[i], p_copy);
                 pre_acts[i] = p_copy;
             }
             const pre_norm = try arena.alloc(f32, rows * dim_out);
-            @memcpy(pre_norm, h_bufs[n_l - 1].slice(f32)[0 .. rows * dim_out]);
+            try g.downloadF32(h_bufs[n_l - 1], pre_norm);
             const inv_rms = try arena.alloc(f32, rows);
-            @memcpy(inv_rms, b_ir.slice(f32)[0..rows]);
+            try g.downloadF32(b_ir, inv_rms);
             return .{ .inputs = inputs, .pre_acts = pre_acts, .pre_norm = pre_norm, .inv_rms = inv_rms };
         }
 
@@ -952,7 +948,7 @@ pub const OrbModel = struct {
             enc.end();
             cb.commit();
             try cb.wait();
-            @memcpy(dx_out, grad_cur.slice(f32)[0..dx_out.len]);
+            try g.downloadF32(grad_cur, dx_out);
             return;
         }
 
@@ -1198,7 +1194,8 @@ pub const OrbModel = struct {
             try cb_fwd.wait();
 
             // Tiny CPU step: EnergyHead (M=1) + reference energy + ZBL
-            const h_mean_gpu = b_h_mean.slice(f32)[0..D];
+            const h_mean_gpu = try arena.alloc(f32, D);
+            try mtl.downloadF32(b_h_mean, h_mean_gpu);
             const emlp_n = self.energy_mlp.layers.len;
             var e_cur: []const f32 = h_mean_gpu;
             const e_pre: [][]f32 = if (need_vjp) try arena.alloc([]f32, emlp_n - 1) else &.{};
@@ -1255,7 +1252,8 @@ pub const OrbModel = struct {
 
             if (opts.compute_forces) {
                 if (self.cfg.model_type == .direct) {
-                    const fh_slice = f_head_buf.?.slice(f32)[0 .. n_nodes * 3];
+                    const fh_slice = try arena.alloc(f32, n_nodes * 3);
+                    try mtl.downloadF32(f_head_buf.?, fh_slice);
                     const f_head = try arena.alloc(f32, n_nodes * 3);
                     for (0..n_nodes * 3) |i| {
                         f_head[i] = fh_slice[i] * self.cfg.force_norm_std + self.cfg.force_norm_mean;
@@ -1295,13 +1293,14 @@ pub const OrbModel = struct {
                     const b_d_sa = try ws.d_s_attn.ensureF32(mtl, n_edges);
                     const b_d_edge_in = try ws.d_edge_in.ensureF32(mtl, n_edges * edge_in_dim);
 
-                    const dh_init = b_dh_a.slice(f32)[0 .. n_nodes * D];
+                    const dh_init = try arena.alloc(f32, n_nodes * D);
                     const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(n_nodes));
                     for (0..n_nodes) |ni| {
                         for (0..D) |k| dh_init[ni * D + k] = d_e_grad[k] * inv_n;
                     }
-                    @memset(b_de_a.slice(f32)[0 .. n_edges * D], 0.0);
-                    @memset(b_d_env.slice(f32)[0..n_edges], 0.0);
+                    try mtl.uploadF32(b_dh_a, dh_init);
+                    try mtl.zeroF32(b_de_a, n_edges * D);
+                    try mtl.zeroF32(b_d_env, n_edges);
 
                     const cb_bwd = try mtl.commandBuffer();
                     const enc_bwd = try cb_bwd.encoder();
@@ -1377,8 +1376,10 @@ pub const OrbModel = struct {
                     cb_bwd.commit();
                     try cb_bwd.wait();
 
-                    const d_edge_in = b_d_edge_in.slice(f32)[0 .. n_edges * edge_in_dim];
-                    const d_env_gpu = b_d_env.slice(f32)[0..n_edges];
+                    const d_edge_in = try arena.alloc(f32, n_edges * edge_in_dim);
+                    try mtl.downloadF32(b_d_edge_in, d_edge_in);
+                    const d_env_gpu = try arena.alloc(f32, n_edges);
+                    try mtl.downloadF32(b_d_env, d_env_gpu);
                     for (0..n_edges) |e| {
                         const dist = g.distances[e];
                         if (dist <= 1.0e-12) continue;

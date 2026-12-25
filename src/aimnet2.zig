@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const st = @import("safetensors.zig");
 const graph_mod = @import("graph.zig");
 const cpu = @import("cpu_backend.zig");
-const metal = @import("metal_backend.zig");
+const metal = @import("gpu_backend.zig");
 const orb = @import("orb.zig");
 
 const bohr_angstrom: f64 = 0.5291772105638411;
@@ -189,13 +189,7 @@ pub const Aimnet2Model = struct {
         const pool = try cpu.Pool.create(0);
         errdefer pool.destroy();
 
-        const want_gpu = switch (backend) {
-            .cpu => false,
-            .gpu => true,
-            .auto => metal.enabled,
-        };
-        var gpu_opt: ?metal.Engine = if (want_gpu) metal.Engine.open() else null;
-        if (backend == .gpu and gpu_opt == null) return error.MetalUnavailable;
+        var gpu_opt: ?metal.Engine = try metal.Engine.openForBackend(backend);
         errdefer if (gpu_opt) |*g| g.deinit();
         const gpu_ptr: ?*const metal.Engine = if (gpu_opt) |*g| g else null;
 
@@ -367,7 +361,7 @@ pub const Aimnet2Model = struct {
             cb.commit();
             try cb.wait();
 
-            @memcpy(out, cur.slice(f32)[0..out.len]);
+            try g.downloadF32(cur, out);
             if (!save_tape) return .{ .inputs = &.{}, .pre_acts = &.{} };
 
             const inputs = try arena.alloc([]f32, n_l);
@@ -376,11 +370,11 @@ pub const Aimnet2Model = struct {
             for (0..n_acts) |i| {
                 const len = rows * mlp.layers[i].out_dim;
                 const p_copy = try arena.alloc(f32, len);
-                @memcpy(p_copy, pre_bufs[i].slice(f32)[0..len]);
+                try g.downloadF32(pre_bufs[i], p_copy);
                 pre_acts[i] = p_copy;
                 if (i + 1 < n_l) {
                     const a_copy = try arena.alloc(f32, len);
-                    @memcpy(a_copy, act_bufs[i].slice(f32)[0..len]);
+                    try g.downloadF32(act_bufs[i], a_copy);
                     inputs[i + 1] = a_copy;
                 }
             }
@@ -467,7 +461,7 @@ pub const Aimnet2Model = struct {
             enc.end();
             cb.commit();
             try cb.wait();
-            @memcpy(dx_out, grad_cur.slice(f32)[0..dx_out.len]);
+            try g.downloadF32(grad_cur, dx_out);
             return;
         }
 

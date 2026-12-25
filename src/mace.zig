@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const st = @import("safetensors.zig");
 const graph_mod = @import("graph.zig");
 const cpu = @import("cpu_backend.zig");
-const metal = @import("metal_backend.zig");
+const metal = @import("gpu_backend.zig");
 const orb = @import("orb.zig");
 
 const l_offsets = [4]usize{ 0, 1, 4, 9 };
@@ -552,13 +552,7 @@ pub const MaceModel = struct {
         const pool = try cpu.Pool.create(0);
         errdefer pool.destroy();
 
-        const want_gpu = switch (backend) {
-            .cpu => false,
-            .gpu => true,
-            .auto => metal.enabled,
-        };
-        var gpu_opt: ?metal.Engine = if (want_gpu) metal.Engine.open() else null;
-        if (backend == .gpu and gpu_opt == null) return error.MetalUnavailable;
+        var gpu_opt: ?metal.Engine = try metal.Engine.openForBackend(backend);
         errdefer if (gpu_opt) |*g| g.deinit();
         const gpu_ptr: ?*const metal.Engine = if (gpu_opt) |*g| g else null;
 
@@ -920,7 +914,7 @@ pub const MaceModel = struct {
                 try cb.wait();
 
                 const h_next = try arena.alloc(f32, N * C);
-                @memcpy(h_next, b_h_next.slice(f32)[0 .. N * C]);
+                try mtl.downloadF32(b_h_next, h_next);
                 if (layer.has_residual) {
                     sc1_buf = try arena.alloc(f32, N * C);
                     for (0..N) |i| {
@@ -979,8 +973,8 @@ pub const MaceModel = struct {
                 }
                 const b_fa = try ws.g_fcn_a.ensureF32(mtl, E * max_fcn_d);
                 const b_fb = try ws.g_fcn_b.ensureF32(mtl, E * max_fcn_d);
-                @memset(b_g_sh.slice(f32)[0 .. E * 16], 0.0);
-                @memset(b_g_rbf.slice(f32)[0 .. E * n_rbf], 0.0);
+                try mtl.zeroF32(b_g_sh, E * 16);
+                try mtl.zeroF32(b_g_rbf, E * n_rbf);
 
                 var g_h_cpu = try arena.alloc(f32, N * C);
                 @memset(g_h_cpu, 0.0);
@@ -1005,7 +999,7 @@ pub const MaceModel = struct {
                         cpu.linear(self.pool, g_ro1_pre, self.ro1_l1.data, null, g_ro1_in, N, C, H, false, 0.0, false);
                         for (0..N * C) |j| g_h_cpu[j] += g_ro1_in[j];
                     }
-                    @memcpy(b_g_h_next.slice(f32)[0 .. N * C], g_h_cpu);
+                    try mtl.uploadF32(b_g_h_next, g_h_cpu);
 
                     const cb_b = try mtl.commandBuffer();
                     const enc_b = try cb_b.encoder();
@@ -1072,11 +1066,12 @@ pub const MaceModel = struct {
                     try cb_b.wait();
 
                     if (li > 0) {
-                        @memcpy(g_h_cpu, b_g_h_in.slice(f32)[0 .. N * C]);
+                        const g_h_next_host = if (layer.has_residual) try arena.dupe(f32, g_h_cpu) else &.{};
+                        try mtl.downloadF32(b_g_h_in, g_h_cpu);
                         if (layer.has_residual) {
                             for (0..N) |i| {
                                 const w = layer.skip_tp[type_idx[i] * C * C ..][0 .. C * C];
-                                const ghn = b_g_h_next.slice(f32)[i * C ..][0..C];
+                                const ghn = g_h_next_host[i * C ..][0..C];
                                 for (0..C) |co| {
                                     const go = ghn[co];
                                     const wr = w[co * C ..][0..C];
@@ -1087,8 +1082,10 @@ pub const MaceModel = struct {
                     }
                 }
 
-                const g_edge_rbf_gpu = b_g_rbf.slice(f32)[0 .. E * n_rbf];
-                const g_edge_sh_gpu = b_g_sh.slice(f32)[0 .. E * 16];
+                const g_edge_rbf_gpu = try arena.alloc(f32, E * n_rbf);
+                try mtl.downloadF32(b_g_rbf, g_edge_rbf_gpu);
+                const g_edge_sh_gpu = try arena.alloc(f32, E * 16);
+                try mtl.downloadF32(b_g_sh, g_edge_sh_gpu);
                 for (0..E) |e| {
                     const d = nbr.distances[e];
                     if (d <= 1.0e-12) continue;
