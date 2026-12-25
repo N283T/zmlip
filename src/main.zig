@@ -15,17 +15,17 @@ fn printUsage() void {
         \\
         \\Usage:
         \\  zmlip eval  --input <mol.xyz|mol.sdf|complex.cif|complex.pdb> --weights <model.safetensors>
-        \\              [--charge Q] [--spin S] [--forces] [--confidence] [--protonate] [--ph 7.4] [--zhyd PATH] [--cpu|--gpu] [--json]
+        \\              [--charge Q] [--spin S] [--forces] [--confidence] [--protonate] [--ph 7.4] [--zhyd PATH] [--device auto|cuda|metal|cpu] [--cpu|--gpu] [--json]
         \\  zmlip relax --input <in> --out <out.xyz|out.cif> --weights <model.safetensors>
-        \\              [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--protonate] [--ph 7.4] [--zhyd PATH] [--cpu|--gpu] [--verbose]
+        \\              [--fmax 0.05] [--max-steps 200] [--freeze-backbone] [--charge Q] [--spin S] [--protonate] [--ph 7.4] [--zhyd PATH] [--device auto|cuda|metal|cpu] [--cpu|--gpu] [--verbose]
         \\  zmlip bind  --complex <complex.cif|complex.pdb> [--ligand-chain <chain|resname> | --ligand-sdf <lig.sdf>] --weights <model.safetensors>
         \\              [--pocket-radius 8.0] [--protonate] [--ph 7.4] [--zhyd PATH] [--cap-termini|--no-cap-termini] [--relax] [--fmax 0.05] [--max-steps 200]
         \\              [--charge-complex Q] [--charge-pocket Q] [--charge-ligand|--ligand-charge Q]
         \\              [--spin-complex S] [--spin-pocket S] [--spin-ligand S]
-        \\              [--out-json result.json] [--cpu|--gpu]
+        \\              [--out-json result.json] [--device auto|cuda|metal|cpu] [--cpu|--gpu]
         \\  zmlip md    --input <in> --weights <model.safetensors> [--ensemble nve|nvt] [--dt 0.5] [--steps 200]
         \\              [--temp 300] [--friction 0.01] [--sample-every 1] [--seed 42] [--freeze-backbone]
-        \\              [--traj out.xyz] [--charge Q] [--spin S] [--protonate] [--ph 7.4] [--zhyd PATH] [--ligand-sdf lig.sdf] [--pocket-radius R] [--cpu|--gpu] [--json]
+        \\              [--traj out.xyz] [--charge Q] [--spin S] [--protonate] [--ph 7.4] [--zhyd PATH] [--ligand-sdf lig.sdf] [--pocket-radius R] [--device auto|cuda|metal|cpu] [--cpu|--gpu] [--json]
         \\
     , .{build_options.version});
 }
@@ -34,6 +34,16 @@ fn nextArg(args: []const []const u8, i: *usize) ![]const u8 {
     if (i.* + 1 >= args.len) return error.MissingArgValue;
     i.* += 1;
     return args[i.*];
+}
+
+fn parseDeviceFlag(val: []const u8) !zmlip.orb.Backend {
+    if (std.ascii.eqlIgnoreCase(val, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(val, "cuda")) return .cuda;
+    if (std.ascii.eqlIgnoreCase(val, "metal")) return .metal;
+    if (std.ascii.eqlIgnoreCase(val, "gpu")) return .gpu;
+    if (std.ascii.eqlIgnoreCase(val, "cpu")) return .cpu;
+    std.debug.print("Invalid --device '{s}' (expected auto, cuda, metal, gpu, or cpu)\n", .{val});
+    return error.InvalidFlag;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -107,6 +117,8 @@ fn cmdEval(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--json")) {
             json_out = true;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            backend = try parseDeviceFlag(try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -245,6 +257,8 @@ fn cmdRelax(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--verbose")) {
             verbose = true;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            backend = try parseDeviceFlag(try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -384,6 +398,8 @@ fn cmdBind(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             s_ligand = try std.fmt.parseFloat(f32, try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--out-json")) {
             out_json = try nextArg(args, &i);
+        } else if (std.mem.eql(u8, a, "--device")) {
+            backend = try parseDeviceFlag(try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
@@ -721,6 +737,8 @@ fn cmdMd(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !vo
             zhyd_path = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--json")) {
             json_out = true;
+        } else if (std.mem.eql(u8, a, "--device")) {
+            backend = try parseDeviceFlag(try nextArg(args, &i));
         } else if (std.mem.eql(u8, a, "--cpu")) {
             backend = .cpu;
         } else if (std.mem.eql(u8, a, "--gpu")) {
